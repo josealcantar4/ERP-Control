@@ -151,6 +151,8 @@ export function AdminUsersModule({ currentUser, onBack, onRefresh }) {
     }
 
     const currentAreaObj = resolveAreaObj(user.areaId || user.area, areasList);
+    const rawAreaLower = String(user.area || '').trim().toLowerCase();
+    const isUnassignedAreaText = !rawAreaLower || rawAreaLower === 'sin área' || rawAreaLower === 'sin area' || rawAreaLower === 'general';
 
     setUserForm({
       username: user.username,
@@ -159,8 +161,8 @@ export function AdminUsersModule({ currentUser, onBack, onRefresh }) {
       nombre: user.nombre,
       sede: user.sede || '',
       sedeId: user.sedeId || sedeObj?.id || '',
-      area: currentAreaObj?.nombre || user.area || '',
-      areaId: currentAreaObj?.id || user.areaId || '',
+      area: currentAreaObj?.nombre || (isUnassignedAreaText ? '' : user.area) || '',
+      areaId: currentAreaObj?.id || (isUnassignedAreaText ? '' : user.areaId) || '',
       roles: userRoles,
       excluirDestinatario: Boolean(user.excluirDestinatario)
     });

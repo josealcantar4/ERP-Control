@@ -22,9 +22,12 @@ import {
   AlertTriangle,
   AlertCircle,
   History,
-  ChevronDown
+  ChevronDown,
+  Share2,
+  BookmarkPlus,
+  Building2
 } from 'lucide-react';
-import { transferService, formatTransferFolio, canUserDispatch, playCheckSound, playOrderSuccessSound, formatOrderRequestedBy, isDirectDispatch } from '../transferencias';
+import { transferService, formatTransferFolio, canUserDispatch, playCheckSound, playOrderSuccessSound, formatOrderRequestedBy, isDirectDispatch, getTransferObservations } from '../transferencias';
 import { userService } from '../usuarios/userService';
 import { catalogService } from '../catalogo/catalogService';
 import { BarcodeScannerModal } from '../../shared/BarcodeScannerModal';
@@ -34,7 +37,16 @@ import { MarqueeText } from '../../shared/MarqueeText';
 import { TransferDetailModal } from '../transferencias/TransferDetailModal';
 import { DespacharFaltantesModal } from './DespacharFaltantesModal';
 import { DespachoDirectoModal } from './DespachoDirectoModal';
-import { transitionView, QuantityStepper, MarqueeSearchInput, FloatingInput, ConversationBubbles } from '../../shared';
+import {
+  transitionView,
+  QuantityStepper,
+  MarqueeSearchInput,
+  FloatingInput,
+  ConversationBubbles,
+  SwipeableRow,
+  sharePlainText,
+  buildPocaExistenciaShareText
+} from '../../shared';
 import { useModalAnimation, usePendingSync } from '../../hooks';
 
 export const DespacharModule = React.memo(function DespacharModule({ currentUser, onBack, onRefresh }) {
@@ -49,10 +61,13 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
     return (transferService.getLocalSolicitudes() || []).length === 0;
   });
 
-  const [activeTab, setActiveTab] = useState(() => {
-    return localStorage.getItem('erp_despachar_active_tab') || 'despachar';
-  });
+  const [activeTab, setActiveTab] = useState('despachar');
 
+  const [dispatchSearch, setDispatchSearch] = useState('');
+  const [dispatchSedeFilter, setDispatchSedeFilter] = useState('');
+  const [orderProductSearch, setOrderProductSearch] = useState('');
+  const [isPocaExistenciaOpen, setIsPocaExistenciaOpen] = useState(false);
+  const [pocaShareStatus, setPocaShareStatus] = useState('');
   const [historySearch, setHistorySearch] = useState('');
   const [historyLimit, setHistoryLimit] = useState(15);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState(false);
@@ -92,20 +107,27 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
   const { pendingSyncIds } = usePendingSync();
 
   const [dispatchFolioDigits, setDispatchFolioDigits] = useState('');
+  const [dispatchObservaciones, setDispatchObservaciones] = useState('');
   const selectedSolicitudRef = useRef(selectedSolicitud);
   const dispatchFolioDigitsRef = useRef(dispatchFolioDigits);
+  const dispatchObservacionesRef = useRef(dispatchObservaciones);
   useEffect(() => {
     selectedSolicitudRef.current = selectedSolicitud;
   }, [selectedSolicitud]);
   useEffect(() => {
     dispatchFolioDigitsRef.current = dispatchFolioDigits;
   }, [dispatchFolioDigits]);
+  useEffect(() => {
+    dispatchObservacionesRef.current = dispatchObservaciones;
+  }, [dispatchObservaciones]);
   const folioDebounceRef = useRef(null);
+  const dispatchObsDebounceRef = useRef(null);
   const justificationDebounceRef = useRef({});
 
   useEffect(() => {
     return () => {
       if (folioDebounceRef.current) clearTimeout(folioDebounceRef.current);
+      if (dispatchObsDebounceRef.current) clearTimeout(dispatchObsDebounceRef.current);
       Object.keys(justificationDebounceRef.current).forEach((k) => {
         clearTimeout(justificationDebounceRef.current[k]);
       });
@@ -151,6 +173,12 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
   const handleSelectSolicitud = (sol) => {
     if (!sol && selectedSolicitud?.id) {
       flushPendingJustifications(selectedSolicitud.id);
+      transferService.flushPocaExistenciaWrite(selectedSolicitud.id);
+      if (dispatchObsDebounceRef.current) {
+        clearTimeout(dispatchObsDebounceRef.current);
+        dispatchObsDebounceRef.current = null;
+        transferService.updateDispatchObservaciones(selectedSolicitud.id, (dispatchObservacionesRef.current || '').trim());
+      }
     }
     const direction = sol ? 'forward' : 'back';
     const latestSol = sol
@@ -158,15 +186,20 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       : null;
     transitionView(() => {
       setSelectedSolicitud(latestSol);
+      setOrderProductSearch('');
+      setIsPocaExistenciaOpen(false);
+      setPocaShareStatus('');
       window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
       if (latestSol) {
         const initialDigits = latestSol.folio ? String(latestSol.folio).replace(/^TR/i, '').replace(/\D/g, '').slice(0, 12) : '';
         setDispatchFolioDigits(initialDigits);
+        setDispatchObservaciones(String(latestSol.observacionesDespacho || '').slice(0, 1000));
         if (latestSol.id) {
           sessionStorage.setItem('erp_despachar_solicitud_id', latestSol.id);
         }
       } else {
         setDispatchFolioDigits('');
+        setDispatchObservaciones('');
         sessionStorage.removeItem('erp_despachar_solicitud_id');
       }
     }, { direction });
@@ -284,6 +317,8 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
               return {
                 ...refreshed,
                 folio: prev.folio || refreshed.folio,
+                observacionesDespacho: prev.observacionesDespacho !== undefined ? prev.observacionesDespacho : refreshed.observacionesDespacho,
+                pocaExistencia: prev.pocaExistencia !== undefined ? prev.pocaExistencia : refreshed.pocaExistencia,
                 items: (refreshed.items || []).map((it, idx) => {
                   const localIt = prev.items?.[idx];
                   if (!localIt) return it;
@@ -306,6 +341,10 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
             setDispatchFolioDigits(prev => {
               if (prev) return prev;
               return refreshed.folio ? String(refreshed.folio).replace(/^TR/i, '').replace(/\D/g, '').slice(0, 12) : '';
+            });
+            setDispatchObservaciones(prev => {
+              if (prev) return prev;
+              return refreshed.observacionesDespacho ? String(refreshed.observacionesDespacho).slice(0, 1000) : '';
             });
           }
         } else if (!filtered.some(s => s.id === targetId)) {
@@ -366,6 +405,95 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
   };
 
   const readyToDispatch = solicitudes.filter(s => s.estado === 'enviada' || s.estado === 'en_despacho');
+
+  const dispatchSedeOptions = useMemo(() => {
+    const counts = new Map();
+    readyToDispatch.forEach((sol) => {
+      const sedeName = String(sol.sucursalOrigen || '').trim() || 'Sin sucursal';
+      counts.set(sedeName, (counts.get(sedeName) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  }, [readyToDispatch]);
+
+  const filteredReadyToDispatch = useMemo(() => {
+    const q = dispatchSearch.toLowerCase().trim();
+    return readyToDispatch.filter((sol) => {
+      if (dispatchSedeFilter) {
+        const solSede = String(sol.sucursalOrigen || '').trim() || 'Sin sucursal';
+        if (solSede !== dispatchSedeFilter) return false;
+      }
+      if (!q) return true;
+      const folio = (sol.folio || formatTransferFolio(sol) || '').toLowerCase();
+      const sucursal = (sol.sucursalOrigen || '').toLowerCase();
+      const area = (sol.areaOrigen || '').toLowerCase();
+      const solicitante = (sol.usuarioSolicitante || '').toLowerCase();
+      const { requestObs } = getTransferObservations(sol);
+      const obsMatch = requestObs.toLowerCase().includes(q);
+      const itemsMatch = sol.items?.some(it =>
+        (it.descripcion || '').toLowerCase().includes(q) ||
+        (it.codigo || '').toLowerCase().includes(q)
+      );
+      return folio.includes(q) || sucursal.includes(q) || area.includes(q) || solicitante.includes(q) || obsMatch || itemsMatch;
+    });
+  }, [readyToDispatch, dispatchSedeFilter, dispatchSearch]);
+
+  const getPocaKey = (item) => String(item?.codigo || item?.descripcion || '').trim().toUpperCase();
+
+  const handleAddPocaExistencia = (item) => {
+    if (!selectedSolicitud || !item) return;
+    const key = getPocaKey(item);
+    if (!key) return;
+    const currentList = Array.isArray(selectedSolicitud.pocaExistencia) ? selectedSolicitud.pocaExistencia : [];
+    if (currentList.some(p => getPocaKey(p) === key)) {
+      return;
+    }
+    const entry = {
+      codigo: String(item.codigo || '').trim(),
+      descripcion: String(item.descripcion || '').trim(),
+      cantidadSolicitada: item.cantidadSolicitada ?? null,
+      cantidadDespachada: item.cantidadDespachada ?? null,
+      addedBy: currentUser?.username || '',
+      addedAt: new Date().toISOString()
+    };
+    const nextList = [entry, ...currentList];
+    const updatedSol = { ...selectedSolicitud, pocaExistencia: nextList };
+    setSelectedSolicitud(updatedSol);
+    setSolicitudes(prev => prev.map(s => s.id === updatedSol.id ? updatedSol : s));
+    transferService.updatePocaExistencia(selectedSolicitud.id, nextList);
+    playCheckSound();
+  };
+
+  const handleRemovePocaExistencia = (item) => {
+    if (!selectedSolicitud || !item) return;
+    const key = getPocaKey(item);
+    const currentList = Array.isArray(selectedSolicitud.pocaExistencia) ? selectedSolicitud.pocaExistencia : [];
+    const nextList = currentList.filter(p => getPocaKey(p) !== key);
+    if (nextList.length === currentList.length) return;
+    const updatedSol = { ...selectedSolicitud, pocaExistencia: nextList };
+    setSelectedSolicitud(updatedSol);
+    setSolicitudes(prev => prev.map(s => s.id === updatedSol.id ? updatedSol : s));
+    transferService.updatePocaExistencia(selectedSolicitud.id, nextList);
+  };
+
+  const handleSharePocaExistencia = async (e) => {
+    if (e && e.stopPropagation) e.stopPropagation();
+    const list = Array.isArray(selectedSolicitud?.pocaExistencia) ? selectedSolicitud.pocaExistencia : [];
+    if (list.length === 0) return;
+    const text = buildPocaExistenciaShareText(list, selectedSolicitud);
+    const res = await sharePlainText({
+      title: `Poca existencia - ${selectedSolicitud.folio || formatTransferFolio(selectedSolicitud)}`,
+      text
+    });
+    if (res.status === 'copied') {
+      setPocaShareStatus('Copiado');
+      setTimeout(() => setPocaShareStatus(''), 2500);
+    } else if (res.status === 'shared') {
+      setPocaShareStatus('Compartido');
+      setTimeout(() => setPocaShareStatus(''), 2500);
+    }
+  };
   const reportesIncompletos = solicitudes.filter(
     s =>
       s.estado === 'recibida_incompleta' ||
@@ -396,11 +524,13 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       const folio = (sol.folio || formatTransferFolio(sol) || '').toLowerCase();
       const sucursal = (sol.sucursalOrigen || '').toLowerCase();
       const solicitante = (sol.usuarioSolicitante || '').toLowerCase();
+      const { requestObs, dispatchObs } = getTransferObservations(sol);
+      const obsMatch = requestObs.toLowerCase().includes(q) || dispatchObs.toLowerCase().includes(q);
       const itemsMatch = sol.items?.some(it => 
         (it.descripcion || '').toLowerCase().includes(q) ||
         (it.codigo || '').toLowerCase().includes(q)
       );
-      return folio.includes(q) || sucursal.includes(q) || solicitante.includes(q) || itemsMatch;
+      return folio.includes(q) || sucursal.includes(q) || solicitante.includes(q) || obsMatch || itemsMatch;
     });
   }, [sortedCompleted, historySearch]);
 
@@ -675,8 +805,7 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       clearTimeout(justificationDebounceRef.current[index]);
       delete justificationDebounceRef.current[index];
     }
-    const maxQty = item.cantidadSolicitada !== undefined ? Number(item.cantidadSolicitada) : 999999;
-    const validQty = Math.max(0, Math.min(maxQty, Number(newQty)));
+    const validQty = Math.max(0, Number(newQty) || 0);
 
     const shouldBeAtendido = validQty > 0 ? true : item.atendido;
 
@@ -821,10 +950,15 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
         clearTimeout(folioDebounceRef.current);
         folioDebounceRef.current = null;
       }
+      if (dispatchObsDebounceRef.current) {
+        clearTimeout(dispatchObsDebounceRef.current);
+        dispatchObsDebounceRef.current = null;
+      }
       flushPendingJustifications(currentSol.id);
 
       const liveDigits = (dispatchFolioDigitsRef.current || dispatchFolioDigits || '').trim();
       const finalFolio = liveDigits ? `TR${liveDigits}` : (currentSol.folio || fullFolio);
+      const liveDispatchObs = String(dispatchObservacionesRef.current ?? dispatchObservaciones ?? '').trim().slice(0, 1000);
 
       setIsProcessing(true);
       try {
@@ -834,9 +968,13 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
           const despQty = item.cantidadDespachada !== undefined
             ? Number(item.cantidadDespachada)
             : (item.esExtra ? Number(item.cantidad || 1) : Number(item.cantidadSolicitada ?? 1));
-          const motivoClean = item.motivoAjusteDespacho
-            ? String(item.motivoAjusteDespacho).trim()
-            : (item.motivo ? String(item.motivo).trim() : '');
+          const requestedQty = item.esExtra ? 0 : Number(item.cantidadSolicitada ?? 1);
+          const hasQtyDiff = item.esExtra || despQty !== requestedQty;
+          const motivoClean = hasQtyDiff
+            ? (item.motivoAjusteDespacho
+              ? String(item.motivoAjusteDespacho).trim()
+              : (item.motivo ? String(item.motivo).trim() : ''))
+            : '';
 
           const nextItem = {
             ...item,
@@ -853,23 +991,30 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
         });
 
         const ajustesDespacho = itemsFinal
-          .filter(i => !i.esExtra && i.cantidadDespachada < Number(i.cantidadSolicitada ?? 1))
-          .map(i => ({
-            codigo: i.codigo,
-            descripcion: i.descripcion,
-            cantidadSolicitada: Number(i.cantidadSolicitada ?? 1),
-            cantidadDespachada: Number(i.cantidadDespachada),
-            diferencia: Number(i.cantidadSolicitada ?? 1) - Number(i.cantidadDespachada),
-            motivo: i.motivoAjusteDespacho || i.motivo || '',
-            motivoAjusteDespacho: i.motivoAjusteDespacho || i.motivo || '',
-            esRelacionado: Boolean(i.esRelacionado),
-            codigoRelacionado: i.codigoRelacionado || ''
-          }));
+          .filter(i => !i.esExtra && i.cantidadDespachada !== Number(i.cantidadSolicitada ?? 1))
+          .map(i => {
+            const solQty = Number(i.cantidadSolicitada ?? 1);
+            const despQty = Number(i.cantidadDespachada);
+            return {
+              codigo: i.codigo,
+              descripcion: i.descripcion,
+              cantidadSolicitada: solQty,
+              cantidadDespachada: despQty,
+              diferencia: despQty - solQty,
+              tipo: despQty > solQty ? 'excedente' : 'faltante',
+              motivo: i.motivoAjusteDespacho || i.motivo || '',
+              motivoAjusteDespacho: i.motivoAjusteDespacho || i.motivo || '',
+              esRelacionado: Boolean(i.esRelacionado),
+              codigoRelacionado: i.codigoRelacionado || ''
+            };
+          });
 
         await transferService.completeSolicitud(currentSol.id, finalFolio, {
           items: itemsFinal,
           ajustesDespacho,
-          usuarioDespachador: currentUser?.username || 'despacho'
+          usuarioDespachador: currentUser?.username || 'despacho',
+          observacionesDespacho: liveDispatchObs,
+          pocaExistencia: Array.isArray(currentSol.pocaExistencia) ? currentSol.pocaExistencia : []
         });
 
         setDetailSolicitud({
@@ -878,11 +1023,14 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
           folio: finalFolio,
           fechaDespacho: new Date().toISOString(),
           usuarioDespacho: currentUser?.username || 'despacho',
+          observacionesDespacho: liveDispatchObs,
           items: itemsFinal,
-          ajustesDespacho
+          ajustesDespacho,
+          pocaExistencia: Array.isArray(currentSol.pocaExistencia) ? currentSol.pocaExistencia : []
         });
         setSelectedSolicitud(null);
         setDispatchFolioDigits('');
+        setDispatchObservaciones('');
       } catch (err) {
         console.error('Error al completar despacho:', err);
         setDialog({
@@ -1202,13 +1350,55 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
               <div className="flex items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse"></span>
                 <h3 className="text-sm font-bold text-slate-900 tracking-tight">
-                  Listas para Despachar ({readyToDispatch.length})
+                  Listas para Despachar ({filteredReadyToDispatch.length}{dispatchSedeFilter || dispatchSearch ? ` de ${readyToDispatch.length}` : ''})
                 </h3>
               </div>
               <span className="text-[11px] font-medium text-slate-400">
                 Prioridad alta &bull; Enviadas por sucursal
               </span>
             </div>
+
+            {readyToDispatch.length > 0 && (
+              <div className="space-y-2.5">
+                <MarqueeSearchInput
+                  label="Buscar pedido por despachar"
+                  placeholder="Buscar por sucursal, folio, producto o código..."
+                  value={dispatchSearch}
+                  onChange={(e) => setDispatchSearch(e.target.value)}
+                  onClear={() => setDispatchSearch('')}
+                />
+                {dispatchSedeOptions.length > 0 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                    <button
+                      type="button"
+                      onClick={() => setDispatchSedeFilter('')}
+                      className={`px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer border ${
+                        dispatchSedeFilter === ''
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'
+                      }`}
+                    >
+                      Todas ({readyToDispatch.length})
+                    </button>
+                    {dispatchSedeOptions.map((opt) => (
+                      <button
+                        key={opt.name}
+                        type="button"
+                        onClick={() => setDispatchSedeFilter(prev => prev === opt.name ? '' : opt.name)}
+                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer border inline-flex items-center gap-1.5 ${
+                          dispatchSedeFilter === opt.name
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                            : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300'
+                        }`}
+                      >
+                        <Building2 className="w-3 h-3 shrink-0" />
+                        <span>{opt.name} ({opt.count})</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {isLoadingSolicitudes ? (
               <div className="grid grid-cols-1 gap-3">
@@ -1228,9 +1418,24 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
                   Todas las transferencias solicitadas han sido atendidas.
                 </p>
               </div>
+            ) : filteredReadyToDispatch.length === 0 ? (
+              <div className="bg-white dark:bg-slate-900 rounded-3xl p-8 border border-slate-200/80 dark:border-slate-800 text-center space-y-2">
+                <Search className="w-7 h-7 text-slate-300 mx-auto" />
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">Sin coincidencias en pedidos por despachar</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDispatchSearch('');
+                    setDispatchSedeFilter('');
+                  }}
+                  className="text-xs font-bold text-blue-600 hover:underline cursor-pointer"
+                >
+                  Limpiar filtros
+                </button>
+              </div>
             ) : (
               <div className="grid grid-cols-1 gap-3">
-                {readyToDispatch.map((sol) => {
+                {filteredReadyToDispatch.map((sol) => {
                   const totalItems = sol.items?.length || 0;
                   const attendedCount = sol.items?.filter(i => i.atendido).length || 0;
                   const percent = totalItems > 0 ? Math.round((attendedCount / totalItems) * 100) : 0;
@@ -1269,20 +1474,17 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
                             {formatOrderRequestedBy(sol, usersList)}
                           </p>
                           {(() => {
-                            const rawObs = sol.observaciones || sol.motivo || sol.notas;
-                            const obs = typeof rawObs === 'string' ? rawObs.trim() : rawObs;
-                            const isDirect = Boolean(sol.sinSolicitud || sol.esDespachoDirecto);
-                            const isGeneric = isDirect && (!obs || obs === 'Pedido despachado sin haber sido solicitado' || obs === 'Pedido despachado sin haber sido solicitado.');
-                            if (!obs || isGeneric) return null;
+                            const { requestObs } = getTransferObservations(sol);
+                            if (!requestObs) return null;
                             return (
                               <div className="flex items-start gap-1.5 text-xs mt-1">
                                 <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
                                 <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
                                   <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                                    Observaciones:
+                                    Observaciones del Pedido:
                                   </span>
                                   <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
-                                    {obs}
+                                    {requestObs}
                                   </span>
                                 </div>
                               </div>
@@ -1491,22 +1693,36 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
                               )}
                             </div>
                             {(() => {
-                              const rawObs = sol.observaciones || sol.motivo || sol.notas;
-                              const obs = typeof rawObs === 'string' ? rawObs.trim() : rawObs;
-                              const isDirect = Boolean(sol.sinSolicitud || sol.esDespachoDirecto);
-                              const isGeneric = isDirect && (!obs || obs === 'Pedido despachado sin haber sido solicitado' || obs === 'Pedido despachado sin haber sido solicitado.');
-                              if (!obs || isGeneric) return null;
+                              const { requestObs, dispatchObs } = getTransferObservations(sol);
+                              if (!requestObs && !dispatchObs) return null;
                               return (
-                                <div className="flex items-start gap-1.5 text-xs mt-1.5">
-                                  <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
-                                  <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
-                                    <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                                      Observaciones:
-                                    </span>
-                                    <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
-                                      {obs}
-                                    </span>
-                                  </div>
+                                <div className="space-y-1 mt-1.5">
+                                  {requestObs && (
+                                    <div className="flex items-start gap-1.5 text-xs">
+                                      <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
+                                      <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
+                                        <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                                          Observaciones del Pedido:
+                                        </span>
+                                        <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
+                                          {requestObs}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  )}
+                                  {dispatchObs && (
+                                    <div className="flex items-start gap-1.5 text-xs">
+                                      <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mt-[3px]" />
+                                      <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
+                                        <span className="font-bold text-blue-700 dark:text-blue-300 whitespace-nowrap">
+                                          Observaciones del Despacho:
+                                        </span>
+                                        <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
+                                          {dispatchObs}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })()}
@@ -1615,11 +1831,8 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
                   Solicitado por: <strong className="text-slate-800">{selectedSolicitud.usuarioSolicitante || 'Sucursal'}</strong>
                 </p>
                 {(() => {
-                  const rawObs = selectedSolicitud.observaciones || selectedSolicitud.motivo || selectedSolicitud.notas;
-                  const obs = typeof rawObs === 'string' ? rawObs.trim() : rawObs;
-                  const isDirect = Boolean(selectedSolicitud.sinSolicitud || selectedSolicitud.esDespachoDirecto);
-                  const isGeneric = isDirect && (!obs || obs === 'Pedido despachado sin haber sido solicitado' || obs === 'Pedido despachado sin haber sido solicitado.');
-                  if (!obs || isGeneric) return null;
+                  const { requestObs } = getTransferObservations(selectedSolicitud);
+                  if (!requestObs) return null;
                   return (
                     <div className="flex items-start gap-1.5 text-xs pt-1">
                       <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
@@ -1628,7 +1841,7 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
                           Observaciones del Pedido:
                         </span>
                         <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
-                          {obs}
+                          {requestObs}
                         </span>
                       </div>
                     </div>
@@ -1707,125 +1920,256 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
             })()}
           </div>
 
-          <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden divide-y divide-slate-100">
-            {selectedSolicitud.items?.map((item, index) => {
-              const isExtra = Boolean(item.esExtra);
-              const maxQty = isExtra ? undefined : Number(item.cantidadSolicitada ?? 1);
-              const currentQty = item.cantidadDespachada !== undefined
-                ? Number(item.cantidadDespachada)
-                : (isExtra ? Number(item.cantidad || 1) : Number(item.cantidadSolicitada ?? 1));
-              const hasFaltante = !isExtra && currentQty < maxQty;
-              const isZero = currentQty === 0;
+          <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div className="p-3.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-1.5">
+              <MarqueeSearchInput
+                label="Buscar producto en la orden"
+                placeholder="Buscar por descripción o código..."
+                value={orderProductSearch}
+                onChange={(e) => setOrderProductSearch(e.target.value)}
+                onClear={() => setOrderProductSearch('')}
+              />
+              <p className="text-[10px] text-slate-400 dark:text-slate-500 px-1">
+                Desliza un producto a la derecha para marcarlo en <strong>Poca existencia</strong>, o a la izquierda para quitarlo.
+              </p>
+            </div>
+            {(() => {
+              const qProd = orderProductSearch.toLowerCase().trim();
+              const indexedOrderItems = (selectedSolicitud.items || [])
+                .map((item, index) => ({ item, index }))
+                .filter(({ item }) => {
+                  if (!qProd) return true;
+                  const desc = String(item.descripcion || '').toLowerCase();
+                  const code = String(item.codigo || '').toLowerCase();
+                  const altCode = String(item.codigoRelacionado || '').toLowerCase();
+                  return desc.includes(qProd) || code.includes(qProd) || altCode.includes(qProd);
+                });
+
+              if (indexedOrderItems.length === 0) {
+                return (
+                  <div className="p-8 text-center space-y-2">
+                    <Search className="w-7 h-7 text-slate-300 mx-auto" />
+                    <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      No se encontraron productos para "{orderProductSearch}"
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setOrderProductSearch('')}
+                      className="text-xs font-bold text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Mostrar todos
+                    </button>
+                  </div>
+                );
+              }
+
+              const pocaKeySet = new Set((selectedSolicitud.pocaExistencia || []).map(getPocaKey));
 
               return (
-                <div
-                  key={index}
-                  className={`p-4 transition-colors ${
-                    item.atendido ? 'bg-emerald-50/40' : 'hover:bg-slate-50'
-                  }`}
-                >
-                  <div
-                    onClick={() => handleToggleItem(index)}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer select-none"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                      <div
-                        className={`w-6 h-6 rounded-full flex items-center justify-center transition-all shrink-0 ${
-                          item.atendido
-                            ? 'bg-emerald-500 text-white shadow-sm scale-105'
-                            : 'border-2 border-slate-300 text-transparent'
-                        }`}
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {indexedOrderItems.map(({ item, index }) => {
+                    const isExtra = Boolean(item.esExtra);
+                    const requestedQty = isExtra ? undefined : Number(item.cantidadSolicitada ?? 1);
+                    const currentQty = item.cantidadDespachada !== undefined
+                      ? Number(item.cantidadDespachada)
+                      : (isExtra ? Number(item.cantidad || 1) : Number(item.cantidadSolicitada ?? 1));
+                    const hasFaltante = !isExtra && currentQty < requestedQty;
+                    const hasExcedente = !isExtra && currentQty > requestedQty;
+                    const diffExtra = hasExcedente ? currentQty - requestedQty : 0;
+                    const isZero = currentQty === 0;
+                    const isInPoca = pocaKeySet.has(getPocaKey(item));
+
+                    return (
+                      <SwipeableRow
+                        key={index}
+                        onSwipeRight={() => handleAddPocaExistencia(item)}
+                        onSwipeLeft={isInPoca ? () => handleRemovePocaExistencia(item) : undefined}
+                        rightLabel={isInPoca ? 'En Poca existencia' : '+ Poca existencia'}
+                        leftLabel="Quitar de lista"
+                        className="transition-colors"
                       >
-                        <Check className="w-3.5 h-3.5 stroke-[3]" />
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <MarqueeText
-                            text={item.descripcion}
-                            className={`text-sm font-semibold ${
-                              item.atendido
-                                ? 'line-through text-slate-400'
-                                : 'text-slate-900 font-bold'
+                        <div
+                          className={`p-2 transition-colors ${
+                            item.atendido ? 'bg-emerald-50/40' : 'bg-white dark:bg-slate-900 hover:bg-slate-50/60'
+                          }`}
+                        >
+                          <div
+                            className={`p-2.5 sm:p-3 rounded-2xl transition-all ${
+                              isInPoca
+                                ? 'border-2 border-blue-700 bg-blue-50/30 dark:bg-blue-950/20 shadow-xs'
+                                : 'border border-transparent'
                             }`}
-                          />
-                          {isExtra && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
-                              EXTRA
-                            </span>
-                          )}
-                          {hasFaltante && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200 shrink-0">
-                              {isZero ? 'Sin existencias (0 pz)' : `Envío parcial (${currentQty}/${maxQty})`}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5">
-                          <span>Código: {item.codigo}</span>
-                          {item.esRelacionado && (
-                            <span className="text-[9px] font-bold text-indigo-700 bg-indigo-100 px-1.5 py-0.2 rounded-full shrink-0">
-                              Relacionado
-                            </span>
-                          )}
-                          {!isExtra && (
-                            <>
-                              <span>•</span>
-                              <span>Solicitadas: <strong>{maxQty} pz</strong></span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
+                          >
+                            <div
+                              onClick={() => handleToggleItem(index)}
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer select-none"
+                            >
+                              <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                                <div
+                                  className={`w-6 h-6 rounded-full flex items-center justify-center transition-all shrink-0 ${
+                                    item.atendido
+                                      ? 'bg-emerald-500 text-white shadow-sm scale-105'
+                                      : 'border-2 border-slate-300 text-transparent'
+                                  }`}
+                                >
+                                  <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                </div>
 
-                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center" onClick={(e) => e.stopPropagation()}>
-                      {isExtra ? (
-                        <QuantityStepper
-                          value={currentQty}
-                          min={1}
-                          onChange={(newVal) => handleUpdateExtraQty(index, newVal)}
-                          onDelete={(e) => handleRemoveExtraItem(e, index)}
-                          showDelete={true}
-                        />
-                      ) : (
-                        <QuantityStepper
-                          value={currentQty}
-                          min={0}
-                          max={maxQty}
-                          onChange={(newVal) => handleUpdateRequestedItemQty(index, newVal)}
-                          onDelete={() => handleUpdateRequestedItemQty(index, 0)}
-                          showDelete={true}
-                        />
-                      )}
-                    </div>
-                  </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <MarqueeText
+                                      text={item.descripcion}
+                                      className={`text-sm font-semibold ${
+                                        item.atendido
+                                          ? 'line-through text-slate-400'
+                                          : 'text-slate-900 font-bold'
+                                      }`}
+                                    />
+                                    {isInPoca && (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-blue-700 text-white shadow-2xs shrink-0 inline-flex items-center gap-1">
+                                        <BookmarkPlus className="w-2.5 h-2.5" />
+                                        <span>Añadido</span>
+                                      </span>
+                                    )}
+                                    {isExtra && (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
+                                        EXTRA
+                                      </span>
+                                    )}
+                                    {hasFaltante && (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-transparent text-amber-800 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30 shrink-0">
+                                        {isZero ? 'Sin existencias (0 pz)' : `Envío parcial (${currentQty}/${requestedQty})`}
+                                      </span>
+                                    )}
+                                    {hasExcedente && (
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 dark:bg-transparent text-blue-800 dark:text-blue-400 border border-blue-200 dark:border-blue-500/30 shrink-0">
+                                        +{diffExtra} de más ({currentQty}/{requestedQty})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5">
+                                    <span>Código: {item.codigo}</span>
+                                    {item.esRelacionado && (
+                                      <span className="text-[9px] font-bold text-indigo-700 bg-indigo-100 px-1.5 py-0.2 rounded-full shrink-0">
+                                        Relacionado
+                                      </span>
+                                    )}
+                                    {!isExtra && (
+                                      <>
+                                        <span>•</span>
+                                        <span>Solicitadas: <strong>{requestedQty} pz</strong></span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
 
-                  {(hasFaltante || isExtra) && (
-                    <div
-                      className="mt-3 pt-3 border-t border-slate-200 sm:pl-9 transition-opacity duration-200"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <FloatingInput
-                        label={isExtra ? 'Motivo del producto extra (Opcional)' : 'Motivo del ajuste / faltante (Opcional)'}
-                        value={item.motivoAjusteDespacho ?? item.motivo ?? ''}
-                        onChange={(e) => handleUpdateItemJustification(index, e.target.value)}
-                        onFocus={handleInputScrollIntoView}
-                        onBlur={() => handleJustificationBlur(index)}
-                        placeholder={
-                          isExtra
-                            ? 'Ej. Envío adicional, sustitución o apoyo a sucursal...'
-                            : 'Ej. Producto dañado en almacén o falta de stock temporal'
-                        }
-                        icon={FileText}
-                      />
-                    </div>
-                  )}
+                              <div className="flex items-center gap-2 shrink-0 self-end sm:self-center" onClick={(e) => e.stopPropagation()}>
+                                {isExtra ? (
+                                  <QuantityStepper
+                                    value={currentQty}
+                                    min={1}
+                                    onChange={(newVal) => handleUpdateExtraQty(index, newVal)}
+                                    onDelete={(e) => handleRemoveExtraItem(e, index)}
+                                    showDelete={true}
+                                  />
+                                ) : (
+                                  <QuantityStepper
+                                    value={currentQty}
+                                    min={0}
+                                    onChange={(newVal) => handleUpdateRequestedItemQty(index, newVal)}
+                                    onDelete={() => handleUpdateRequestedItemQty(index, 0)}
+                                    showDelete={true}
+                                  />
+                                )}
+                              </div>
+                            </div>
+
+                            {(hasFaltante || hasExcedente || isExtra) && (
+                              <div
+                                className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 sm:pl-9 transition-opacity duration-200"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <FloatingInput
+                                  label={
+                                    isExtra
+                                      ? 'Motivo del producto extra (Opcional)'
+                                      : hasExcedente
+                                      ? `Motivo del excedente (+${diffExtra} pz) (Opcional)`
+                                      : 'Motivo del ajuste / faltante (Opcional)'
+                                  }
+                                  value={item.motivoAjusteDespacho ?? item.motivo ?? ''}
+                                  onChange={(e) => handleUpdateItemJustification(index, e.target.value)}
+                                  onFocus={handleInputScrollIntoView}
+                                  onBlur={() => handleJustificationBlur(index)}
+                                  placeholder={
+                                    isExtra
+                                      ? 'Ej. Envío adicional, sustitución o apoyo a sucursal...'
+                                      : hasExcedente
+                                      ? 'Ej. Caja cerrada con más piezas, apoyo por alta demanda...'
+                                      : 'Ej. Producto dañado en almacén o falta de stock temporal'
+                                  }
+                                  icon={FileText}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </SwipeableRow>
+                    );
+                  })}
                 </div>
               );
-            })}
+            })()}
           </div>
 
           {(selectedSolicitud.estado === 'enviada' || selectedSolicitud.estado === 'en_despacho') ? (
-            <div className="pt-2">
+            <div className="space-y-3 pt-1">
+              <div className="bg-white dark:bg-slate-900 rounded-3xl p-4 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-1.5">
+                <FloatingInput
+                  label="Observaciones del Despacho (opcional)"
+                  multiline
+                  rows={3}
+                  maxLength={1000}
+                  value={dispatchObservaciones}
+                  onFocus={handleInputScrollIntoView}
+                  onChange={(e) => {
+                    const val = e.target.value.slice(0, 1000);
+                    setDispatchObservaciones(val);
+                    setSelectedSolicitud(prev => prev ? ({ ...prev, observacionesDespacho: val }) : null);
+                    if (dispatchObsDebounceRef.current) clearTimeout(dispatchObsDebounceRef.current);
+                    dispatchObsDebounceRef.current = setTimeout(() => {
+                      dispatchObsDebounceRef.current = null;
+                      if (selectedSolicitud?.id) {
+                        transferService.updateDispatchObservaciones(selectedSolicitud.id, val.trim());
+                      }
+                    }, 450);
+                  }}
+                  onBlur={() => {
+                    if (dispatchObsDebounceRef.current) {
+                      clearTimeout(dispatchObsDebounceRef.current);
+                      dispatchObsDebounceRef.current = null;
+                    }
+                    if (selectedSolicitud?.id) {
+                      transferService.updateDispatchObservaciones(selectedSolicitud.id, (dispatchObservacionesRef.current || '').trim());
+                    }
+                  }}
+                  placeholder="Ej. Se envían en 2 cajas selladas, sustitución de lote o nota para quien recibe..."
+                  icon={FileText}
+                />
+                <div className="flex justify-end px-1">
+                  <span className={`text-[10px] font-mono font-semibold ${
+                    dispatchObservaciones.length >= 1000
+                      ? 'text-red-500 dark:text-red-400'
+                      : dispatchObservaciones.length >= 900
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}>
+                    {dispatchObservaciones.length} / 1000
+                  </span>
+                </div>
+              </div>
+
               <button
                 type="button"
                 onClick={handleFinalizeDispatch}
@@ -1853,6 +2197,77 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
               </button>
             </div>
           )}
+
+          {(() => {
+            const pocaList = Array.isArray(selectedSolicitud.pocaExistencia) ? selectedSolicitud.pocaExistencia : [];
+            return (
+              <div className="bg-white dark:bg-slate-900 rounded-3xl border border-blue-700/30 dark:border-blue-500/30 shadow-sm overflow-hidden">
+                <div className="px-4 py-3.5 bg-blue-50/60 dark:bg-slate-800/70 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsPocaExistenciaOpen(prev => !prev)}
+                    className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <BookmarkPlus className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+                    <span className="text-xs font-extrabold text-blue-900 dark:text-blue-300 uppercase tracking-wider truncate">
+                      Poca existencia ({pocaList.length})
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 transition-transform duration-200 ${
+                        isPocaExistenciaOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {pocaList.length > 0 && (
+                    <button
+                      type="button"
+                      data-no-swipe="true"
+                      onClick={handleSharePocaExistencia}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-700 hover:bg-blue-600 active:scale-95 text-white text-[11px] font-bold rounded-xl shadow-xs transition-all cursor-pointer shrink-0"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>{pocaShareStatus || 'Compartir'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {isPocaExistenciaOpen && (
+                  <div className="border-t border-blue-100 dark:border-slate-800">
+                    {pocaList.length === 0 ? (
+                      <p className="p-4 text-xs text-slate-500 dark:text-slate-400 text-center">
+                        Desliza cualquier producto de la lista hacia la derecha para agregarlo aquí.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {pocaList.map((pItem, pIdx) => (
+                          <SwipeableRow
+                            key={getPocaKey(pItem) + '-' + pIdx}
+                            onSwipeLeft={() => handleRemovePocaExistencia(pItem)}
+                            leftLabel="Eliminar"
+                          >
+                            <div className="px-4 py-3 bg-white dark:bg-slate-900 flex items-center justify-between gap-3">
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                                  {pItem.descripcion}
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                                  EAN: {pItem.codigo || 'Sin código'}
+                                </p>
+                              </div>
+                              <span className="text-[10px] font-semibold text-slate-400 dark:text-slate-500 shrink-0">
+                                ← Desliza para quitar
+                              </span>
+                            </div>
+                          </SwipeableRow>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
         </div>
       )}
@@ -1907,6 +2322,7 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       <TransferDetailModal
         isOpen={Boolean(detailSolicitud)}
         solicitud={detailSolicitud}
+        currentUser={currentUser}
         onClose={() => {
           if (detailSolicitud?.id) {
             transferService.dismissNotification(`tr-falt-${detailSolicitud.id}`);

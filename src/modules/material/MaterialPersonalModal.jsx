@@ -7,6 +7,7 @@ import { createPortal } from 'react-dom';
 import { X, UserPlus, Plus, Trash2, AlertCircle, Building2, Briefcase, Edit2, Check, RotateCcw } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
 import { FloatingInput, playSuccessSound } from '../../shared';
+import { ModalDialog } from '../../shared/ModalDialog';
 
 export function MaterialPersonalModal({
   isOpen,
@@ -18,17 +19,31 @@ export function MaterialPersonalModal({
   onDeletePersonal,
   canDelete = false
 }) {
-  const { shouldRender, cardRef, handleClose, handleBackdropClick, backdropClass, cardClass, cardStyle } = useModalAnimation({
-    isOpen,
-    onClose
-  });
-
   const [editingPerson, setEditingPerson] = useState(null);
   const [nombre, setNombre] = useState('');
   const [puesto, setPuesto] = useState('');
   const [area, setArea] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const [dialog, setDialog] = useState({
+    isOpen: false,
+    type: 'confirm',
+    title: '',
+    message: '',
+    variant: 'danger',
+    confirmText: 'Sí, eliminar',
+    cancelText: 'Cancelar',
+    onConfirm: () => {},
+    onCancel: () => {}
+  });
+  const closeDialog = () => setDialog(prev => ({ ...prev, isOpen: false }));
+
+  const { shouldRender, cardRef, handleClose, handleBackdropClick, backdropClass, cardClass, cardStyle } = useModalAnimation({
+    isOpen,
+    onClose,
+    preventClose: dialog.isOpen || isSubmitting
+  });
 
   const handleCancelEdit = () => {
     setEditingPerson(null);
@@ -49,6 +64,7 @@ export function MaterialPersonalModal({
   useEffect(() => {
     if (!isOpen) {
       handleCancelEdit();
+      closeDialog();
     }
   }, [isOpen]);
 
@@ -56,9 +72,27 @@ export function MaterialPersonalModal({
 
   const handleDeletePersonal = (person) => {
     if (!person) return;
-    if (window.confirm(`¿Estás seguro de que deseas eliminar a "${person.nombre}" de la lista de personal?\nEsta acción no se puede deshacer.`)) {
-      onDeletePersonal(person.id);
-    }
+    setDialog({
+      isOpen: true,
+      type: 'confirm',
+      variant: 'danger',
+      title: '¿Eliminar persona de la lista?',
+      message: `¿Estás seguro de que deseas eliminar a "${person.nombre}" de la lista de personal?\nEsta acción no se puede deshacer.`,
+      confirmText: 'Sí, eliminar',
+      cancelText: 'Cancelar',
+      onConfirm: async () => {
+        closeDialog();
+        try {
+          if (editingPerson?.id === person.id) {
+            handleCancelEdit();
+          }
+          await onDeletePersonal(person.id);
+        } catch (err) {
+          setErrorMsg(err.message || 'Error al eliminar persona.');
+        }
+      },
+      onCancel: closeDialog
+    });
   };
 
   const handleSubmit = async (e) => {
@@ -216,25 +250,25 @@ export function MaterialPersonalModal({
                         isItemEditing ? 'bg-indigo-50/70 dark:bg-indigo-900/30 border-l-4 border-l-indigo-600' : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                       }`}
                     >
-                      <div>
-                        <h4 className="font-bold text-slate-900 dark:text-slate-100">{p.nombre}</h4>
-                        <div className="flex items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      <div className="min-w-0 flex-1">
+                        <h4 className="font-bold text-slate-900 dark:text-slate-100 truncate">{p.nombre}</h4>
+                        <div className="flex items-center gap-2 flex-wrap text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                           {p.puesto && (
                             <span className="flex items-center gap-0.5">
-                              <Briefcase className="w-3 h-3 text-slate-400" />
-                              {p.puesto}
+                              <Briefcase className="w-3 h-3 text-slate-400 shrink-0" />
+                              <span>{p.puesto}</span>
                             </span>
                           )}
                           {p.area && (
                             <span className="flex items-center gap-0.5 font-medium text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-transparent px-1.5 py-0.5 rounded-md border border-transparent dark:border-indigo-500/30">
-                              <Building2 className="w-3 h-3" />
-                              {p.area}
+                              <Building2 className="w-3 h-3 shrink-0" />
+                              <span>{p.area}</span>
                             </span>
                           )}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           onClick={() => handleStartEdit(p)}
@@ -272,5 +306,21 @@ export function MaterialPersonalModal({
     </div>
   );
 
-  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
+  return typeof document !== 'undefined' ? createPortal(
+    <>
+      {modalContent}
+      <ModalDialog
+        isOpen={dialog.isOpen}
+        type={dialog.type}
+        title={dialog.title}
+        message={dialog.message}
+        variant={dialog.variant}
+        confirmText={dialog.confirmText}
+        cancelText={dialog.cancelText}
+        onConfirm={dialog.onConfirm}
+        onCancel={dialog.onCancel}
+      />
+    </>,
+    document.body
+  ) : modalContent;
 }

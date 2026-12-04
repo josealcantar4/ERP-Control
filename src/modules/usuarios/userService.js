@@ -28,6 +28,29 @@ import {
 
 const CURRENT_USER_KEY = 'erp_current_user';
 
+let adminInitDone = false;
+let adminInitPromise = null;
+let cachedUsersList = null;
+const usersCallbacks = new Set();
+let globalUsersUnsub = null;
+
+function mapUserDoc(d) {
+  const data = d.data();
+  const userRoles = data.roles || data.rol || ['solicitar'];
+  return {
+    id: d.id,
+    username: data.username || d.id,
+    virtualEmail: data.virtualEmail || deriveVirtualEmail(data.username || d.id),
+    nombre: data.nombre || data.username || d.id,
+    sede: data.sede || 'Sin sede',
+    sedeId: data.sedeId || '',
+    area: data.area || 'Sin área',
+    areaId: data.areaId || '',
+    roles: Array.isArray(userRoles) ? userRoles : [userRoles],
+    excluirDestinatario: Boolean(data.excluirDestinatario)
+  };
+}
+
 async function hashPassword(plainText) {
   const encoder = new TextEncoder();
   const data = encoder.encode(String(plainText));
@@ -80,108 +103,106 @@ export function findConflictingUser(users, candidateUsername, excludeId = null) 
 
 export const userService = {
   async ensureAdminInitialized() {
-    try {
-      const snapAll = await getDocs(collection(db, 'usuarios'));
-      const adminDoc = snapAll.docs.find(d => (d.data()?.username || '').toLowerCase() === 'administrador');
+    if (adminInitDone) return;
+    if (adminInitPromise) return adminInitPromise;
 
-      if (!adminDoc) {
-        const initialPassword = (typeof crypto !== 'undefined' && crypto.randomUUID)
-          ? crypto.randomUUID().replace(/-/g, '').substring(0, 10)
-          : String(Date.now()).slice(-8);
+    adminInitPromise = (async () => {
+      try {
+        const snapAll = await getDocs(collection(db, 'usuarios'));
+        const adminDoc = snapAll.docs.find(d => (d.data()?.username || '').toLowerCase() === 'administrador');
 
-        const hashedInitial = await hashPassword(initialPassword);
-        const virtualEmail = deriveVirtualEmail('Administrador');
-        let authUid = '';
+        if (!adminDoc) {
+          const initialPassword = (typeof crypto !== 'undefined' && crypto.randomUUID)
+            ? crypto.randomUUID().replace(/-/g, '').substring(0, 10)
+            : String(Date.now()).slice(-8);
 
-        try {
-          const cred = await createUserWithEmailAndPassword(secondaryAuth, virtualEmail, hashedInitial);
-          authUid = cred.user?.uid || '';
-        } catch (authErr) {
-          if (authErr?.code !== 'auth/email-already-in-use') {
-            console.warn('No se pudo aprovisionar Administrador en Firebase Auth:', authErr);
+          const hashedInitial = await hashPassword(initialPassword);
+          const virtualEmail = deriveVirtualEmail('Administrador');
+          let authUid = '';
+
+          try {
+            const cred = await createUserWithEmailAndPassword(secondaryAuth, virtualEmail, hashedInitial);
+            authUid = cred.user?.uid || '';
+          } catch (authErr) {
+            if (authErr?.code !== 'auth/email-already-in-use') {
+              console.warn('No se pudo aprovisionar Administrador en Firebase Auth:', authErr);
+            }
+          } finally {
+            await signOut(secondaryAuth).catch(() => {});
           }
-        } finally {
-          await signOut(secondaryAuth).catch(() => {});
+
+          const newAdminRef = doc(collection(db, 'usuarios'));
+          await setDoc(newAdminRef, {
+            id: newAdminRef.id,
+            username: 'Administrador',
+            password: hashedInitial,
+            ...(authUid ? { authUid } : {}),
+            virtualEmail,
+            nombre: 'Administrador General',
+            sede: 'Matriz Centro',
+            area: 'Dirección General',
+            roles: ['solicitar', 'despachar', 'material', 'admin', 'catalogo'],
+            excluirDestinatario: true,
+            mustChangePassword: true,
+            createdAt: new Date().toISOString()
+          });
+
+          console.info(
+            `%c[ERP SETUP] ✅ Usuario Administrador creado.` +
+            `\n  Contraseña inicial: ${initialPassword}` +
+            `\n  ⚠️  Cámbiela de inmediato desde el panel de administración.`,
+            'color: #f59e0b; font-weight: bold; font-size: 13px;'
+          );
         }
-
-        const newAdminRef = doc(collection(db, 'usuarios'));
-        await setDoc(newAdminRef, {
-          id: newAdminRef.id,
-          username: 'Administrador',
-          password: hashedInitial,
-          ...(authUid ? { authUid } : {}),
-          virtualEmail,
-          nombre: 'Administrador General',
-          sede: 'Matriz Centro',
-          area: 'Dirección General',
-          roles: ['solicitar', 'despachar', 'material', 'admin', 'catalogo'],
-          excluirDestinatario: true,
-          mustChangePassword: true,
-          createdAt: new Date().toISOString()
-        });
-
-        console.info(
-          `%c[ERP SETUP] ✅ Usuario Administrador creado.` +
-          `\n  Contraseña inicial: ${initialPassword}` +
-          `\n  ⚠️  Cámbiela de inmediato desde el panel de administración.`,
-          'color: #f59e0b; font-weight: bold; font-size: 13px;'
-        );
+        adminInitDone = true;
+      } catch (e) {
+        console.warn('Verificación inicial de Administrador en Firestore:', e);
+      } finally {
+        adminInitPromise = null;
       }
-    } catch (e) {
-      console.warn('Verificación inicial de Administrador en Firestore:', e);
-    }
+    })();
+
+    return adminInitPromise;
   },
 
   subscribeUsers(onUpdate) {
-    this.ensureAdminInitialized();
-
-    const q = query(collection(db, 'usuarios'));
-    return onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs.map(d => {
-          const data = d.data();
-          const userRoles = data.roles || data.rol || ['solicitar'];
-          return {
-            id: d.id,
-            username: data.username || d.id,
-            virtualEmail: data.virtualEmail || deriveVirtualEmail(data.username || d.id),
-            nombre: data.nombre || data.username || d.id,
-            sede: data.sede || 'Sin sede',
-            sedeId: data.sedeId || '',
-            area: data.area || 'Sin área',
-            areaId: data.areaId || '',
-            roles: Array.isArray(userRoles) ? userRoles : [userRoles],
-            excluirDestinatario: Boolean(data.excluirDestinatario)
-          };
-        });
-        onUpdate(list);
-      },
-      (err) => {
-        console.error('Error leyendo usuarios de Firebase:', err);
+    if (onUpdate && typeof onUpdate === 'function') {
+      usersCallbacks.add(onUpdate);
+      if (cachedUsersList) {
+        onUpdate(cachedUsersList);
       }
-    );
+    }
+
+    if (!globalUsersUnsub) {
+      const q = query(collection(db, 'usuarios'));
+      globalUsersUnsub = onSnapshot(
+        q,
+        (snap) => {
+          const list = snap.docs.map(mapUserDoc);
+          cachedUsersList = list;
+          usersCallbacks.forEach(cb => cb(list));
+        },
+        (err) => {
+          console.error('Error leyendo usuarios de Firebase:', err);
+        }
+      );
+    }
+
+    return () => {
+      if (onUpdate) usersCallbacks.delete(onUpdate);
+      if (usersCallbacks.size === 0 && globalUsersUnsub) {
+        globalUsersUnsub();
+        globalUsersUnsub = null;
+      }
+    };
   },
 
   async refreshUsers() {
     try {
       const snap = await getDocs(collection(db, 'usuarios'));
-      const list = snap.docs.map(d => {
-        const data = d.data();
-        const userRoles = data.roles || data.rol || ['solicitar'];
-        return {
-          id: d.id,
-          username: data.username || d.id,
-          virtualEmail: data.virtualEmail || deriveVirtualEmail(data.username || d.id),
-          nombre: data.nombre || data.username || d.id,
-          sede: data.sede || 'Sin sede',
-          sedeId: data.sedeId || '',
-          area: data.area || 'Sin área',
-          areaId: data.areaId || '',
-          roles: Array.isArray(userRoles) ? userRoles : [userRoles],
-          excluirDestinatario: Boolean(data.excluirDestinatario)
-        };
-      });
+      const list = snap.docs.map(mapUserDoc);
+      cachedUsersList = list;
+      usersCallbacks.forEach(cb => cb(list));
       window.dispatchEvent(new CustomEvent('erp_users_refreshed', { detail: list }));
       return list;
     } catch (err) {
@@ -322,7 +343,7 @@ export const userService = {
       nombre: data.nombre || data.username,
       sede: data.sede || 'Matriz Centro',
       sedeId: data.sedeId || '',
-      area: data.area || 'General',
+      area: data.area || 'Sin área',
       areaId: data.areaId || '',
       roles: Array.isArray(roles) ? roles : [roles],
       excluirDestinatario: Boolean(data.excluirDestinatario)
@@ -521,9 +542,9 @@ export const userService = {
         username: updated.username,
         nombre: updated.nombre || existing.nombre,
         sede: updated.sede || existing.sede,
-        sedeId: updated.sedeId || existing.sedeId || '',
-        area: updated.area || existing.area,
-        areaId: updated.areaId || existing.areaId || '',
+        sedeId: updated.sedeId !== undefined ? updated.sedeId : (existing.sedeId || ''),
+        area: updated.area !== undefined ? (updated.area || 'Sin área') : (existing.area || 'Sin área'),
+        areaId: updated.areaId !== undefined ? updated.areaId : (existing.areaId || ''),
         roles: updated.roles,
         excluirDestinatario: updated.excluirDestinatario
       };
@@ -583,6 +604,53 @@ export const userService = {
       return JSON.parse(raw);
     } catch {
       return null;
+    }
+  },
+
+  subscribeCurrentUser(currentUser, onUpdate) {
+    if (!currentUser?.id || typeof onUpdate !== 'function') return () => {};
+    try {
+      const userDocRef = doc(db, 'usuarios', currentUser.id);
+      return onSnapshot(
+        userDocRef,
+        (snap) => {
+          if (!snap.exists()) return;
+          const data = snap.data() || {};
+          const roles = data.roles || data.rol || ['solicitar'];
+          const normalizedRoles = Array.isArray(roles) ? roles : [roles];
+          const latestLocal = this.getCurrentUser() || currentUser;
+          const nextUser = {
+            ...latestLocal,
+            id: snap.id,
+            username: data.username || latestLocal.username,
+            nombre: data.nombre || data.username || latestLocal.nombre,
+            sede: data.sede || 'Sin sede',
+            sedeId: data.sedeId || '',
+            area: data.area || 'Sin área',
+            areaId: data.areaId || '',
+            roles: normalizedRoles,
+            excluirDestinatario: Boolean(data.excluirDestinatario)
+          };
+
+          const changed =
+            nextUser.username !== latestLocal.username ||
+            nextUser.nombre !== latestLocal.nombre ||
+            nextUser.sede !== latestLocal.sede ||
+            nextUser.sedeId !== (latestLocal.sedeId || '') ||
+            nextUser.area !== latestLocal.area ||
+            nextUser.areaId !== (latestLocal.areaId || '') ||
+            nextUser.excluirDestinatario !== Boolean(latestLocal.excluirDestinatario) ||
+            JSON.stringify(nextUser.roles) !== JSON.stringify(latestLocal.roles || []);
+
+          if (changed) {
+            localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(nextUser));
+            onUpdate(nextUser);
+          }
+        },
+        () => {}
+      );
+    } catch {
+      return () => {};
     }
   },
 

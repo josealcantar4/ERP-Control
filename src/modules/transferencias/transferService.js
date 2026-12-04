@@ -15,20 +15,84 @@ const PENDING_SYNC_STORAGE_KEY = 'erp_pending_sync_solicitudes';
 
 const activePendingSyncCallbacks = new Set();
 const inFlightWrites = new Map();
-const IN_FLIGHT_WRITE_TIMEOUT_MS = 10000;
+const pendingDraftTimers = new Map();
+const pendingPocaTimers = new Map();
+const remoteHasPendingMap = new Map();
+const IN_FLIGHT_WRITE_TIMEOUT_MS = 120000;
+const DRAFT_CLOUD_DEBOUNCE_MS = 3500;
+const POCA_CLOUD_DEBOUNCE_MS = 1200;
 let cachedPendingSyncMap = null;
 let pendingSyncRetryTimer = null;
 
-function isWriteInFlight(solicitudId, maxAgeMs = IN_FLIGHT_WRITE_TIMEOUT_MS) {
+function computePayloadSignature(sanitized) {
+  try {
+    return JSON.stringify(sanitized);
+  } catch {
+    return '';
+  }
+}
+
+function isOrderSyncedWithRemote(localItem, remoteItem) {
+  if (!localItem || !remoteItem) return false;
+  if (String(localItem.estado || '') !== String(remoteItem.estado || '')) return false;
+  if ((localItem.folio || '') !== (remoteItem.folio || '')) return false;
+  if ((localItem.observaciones || '') !== (remoteItem.observaciones || '')) return false;
+  if ((localItem.observacionesDespacho || '') !== (remoteItem.observacionesDespacho || '')) return false;
+  if ((localItem.observacionesRecepcion || '') !== (remoteItem.observacionesRecepcion || '')) return false;
+  if ((localItem.sucursalDestino || '') !== (remoteItem.sucursalDestino || '')) return false;
+  if ((localItem.areaDestino || '') !== (remoteItem.areaDestino || '')) return false;
+  if (Boolean(localItem.despachada) !== Boolean(remoteItem.despachada)) return false;
+  if (Boolean(localItem.recibida) !== Boolean(remoteItem.recibida)) return false;
+  if (Boolean(localItem.enTransito) !== Boolean(remoteItem.enTransito)) return false;
+  if ((localItem.recepcionProgreso?.updatedAt || '') !== (remoteItem.recepcionProgreso?.updatedAt || '')) return false;
+  if ((localItem.reporteFaltantes?.length || 0) !== (remoteItem.reporteFaltantes?.length || 0)) return false;
+  if (Boolean(localItem.resolucionFaltantes) !== Boolean(remoteItem.resolucionFaltantes)) return false;
+
+  const lPoca = Array.isArray(localItem.pocaExistencia) ? localItem.pocaExistencia : [];
+  const rPoca = Array.isArray(remoteItem.pocaExistencia) ? remoteItem.pocaExistencia : [];
+  if (lPoca.length !== rPoca.length) return false;
+  for (let i = 0; i < lPoca.length; i++) {
+    if (String(lPoca[i]?.codigo || '') !== String(rPoca[i]?.codigo || '')) return false;
+  }
+
+  const lItems = Array.isArray(localItem.items) ? localItem.items : [];
+  const rItems = Array.isArray(remoteItem.items) ? remoteItem.items : [];
+  if (lItems.length !== rItems.length) return false;
+
+  for (let i = 0; i < lItems.length; i++) {
+    const l = lItems[i] || {};
+    const r = rItems[i] || {};
+    if (String(l.codigo || '') !== String(r.codigo || '')) return false;
+    if (Number(l.cantidadSolicitada || 0) !== Number(r.cantidadSolicitada || 0)) return false;
+    if (Number(l.cantidadDespachada || 0) !== Number(r.cantidadDespachada || 0)) return false;
+    if (Number(l.cantidadRecibida || 0) !== Number(r.cantidadRecibida || 0)) return false;
+    if (Boolean(l.atendido) !== Boolean(r.atendido)) return false;
+    if (Boolean(l.despachado) !== Boolean(r.despachado)) return false;
+    if (Boolean(l.recibido) !== Boolean(r.recibido)) return false;
+    if ((l.observacionRecepcion || '') !== (r.observacionRecepcion || '')) return false;
+  }
+  return true;
+}
+
+function isWriteInFlight(solicitudId, maxAgeMs = IN_FLIGHT_WRITE_TIMEOUT_MS, force = false) {
   if (!solicitudId) return false;
   const entry = inFlightWrites.get(solicitudId);
   if (!entry) return false;
-  const startedAt = typeof entry === 'object' ? (entry.startedAt || 0) : Number(entry || 0);
-  if (Date.now() - startedAt > maxAgeMs) {
-    inFlightWrites.delete(solicitudId);
-    return false;
+
+  if (!entry.settled) {
+    if (Date.now() - (entry.startedAt || 0) > maxAgeMs) {
+      inFlightWrites.delete(solicitudId);
+      return false;
+    }
+    return true;
   }
-  return true;
+
+  if (entry.failed) {
+    if (force) return false;
+    return Date.now() < (entry.retryAt || 0);
+  }
+
+  return false;
 }
 
 function loadPendingSyncMap() {
@@ -147,22 +211,90 @@ function ensurePendingSyncRetryLoop() {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         transferService.syncOfflineOrders();
       }
-    }, 15000);
+    }, 30000);
   }
 }
 
-function queueFirestoreWrite(solicitudId, payload) {
+function cancelDraftFirestoreWrite(solicitudId) {
+  if (!solicitudId) return;
+  const timerId = pendingDraftTimers.get(solicitudId);
+  if (timerId) {
+    clearTimeout(timerId);
+    pendingDraftTimers.delete(solicitudId);
+  }
+}
+
+function cancelPocaFirestoreWrite(solicitudId) {
+  if (!solicitudId) return;
+  const timerId = pendingPocaTimers.get(solicitudId);
+  if (timerId) {
+    clearTimeout(timerId);
+    pendingPocaTimers.delete(solicitudId);
+  }
+}
+
+function schedulePocaFirestoreWrite(solicitudId) {
+  if (!isFirebaseConfigured || !solicitudId) return;
+  cancelPocaFirestoreWrite(solicitudId);
+  const timerId = setTimeout(() => {
+    pendingPocaTimers.delete(solicitudId);
+    const localLatest = getLocalSolicitudes().find(s => s.id === solicitudId);
+    if (localLatest) {
+      queueFirestoreWrite(solicitudId, localLatest);
+    }
+  }, POCA_CLOUD_DEBOUNCE_MS);
+  pendingPocaTimers.set(solicitudId, timerId);
+}
+
+function scheduleDraftFirestoreWrite(solicitudId, payload) {
+  if (!isFirebaseConfigured || !solicitudId || !payload) return;
+  cancelDraftFirestoreWrite(solicitudId);
+  const timerId = setTimeout(() => {
+    pendingDraftTimers.delete(solicitudId);
+    const localLatest = getLocalSolicitudes().find(s => s.id === solicitudId);
+    if (localLatest && localLatest.estado && localLatest.estado !== 'borrador') {
+      return;
+    }
+    queueFirestoreWrite(solicitudId, localLatest || payload);
+  }, DRAFT_CLOUD_DEBOUNCE_MS);
+  pendingDraftTimers.set(solicitudId, timerId);
+}
+
+function queueFirestoreWrite(solicitudId, payload, options = {}) {
   if (!isFirebaseConfigured || !solicitudId || !payload) return;
 
   const deletedIds = getDeletedSolicitudesIds();
   if (deletedIds.has(solicitudId)) return;
 
-  const writeTs = Date.now();
-  markSolicitudPendingSync(solicitudId, writeTs);
-  inFlightWrites.set(solicitudId, { ts: writeTs, startedAt: Date.now() });
+  cancelDraftFirestoreWrite(solicitudId);
+  cancelPocaFirestoreWrite(solicitudId);
 
   try {
     const sanitized = cleanForFirestore(payload);
+    const sig = computePayloadSignature(sanitized);
+    const prevEntry = inFlightWrites.get(solicitudId);
+
+    if (prevEntry && !prevEntry.settled && prevEntry.sig === sig && Date.now() - (prevEntry.startedAt || 0) < IN_FLIGHT_WRITE_TIMEOUT_MS) {
+      return;
+    }
+
+    if (!options.force && prevEntry && prevEntry.settled && prevEntry.failed && prevEntry.sig === sig && Date.now() < (prevEntry.retryAt || 0)) {
+      return;
+    }
+
+    const writeTs = Date.now();
+    const prevFailCount = (prevEntry && prevEntry.failed) ? (prevEntry.failCount || 0) : 0;
+    markSolicitudPendingSync(solicitudId, writeTs);
+    inFlightWrites.set(solicitudId, {
+      ts: writeTs,
+      startedAt: writeTs,
+      settled: false,
+      failed: false,
+      failCount: prevFailCount,
+      retryAt: 0,
+      sig
+    });
+
     setDoc(doc(db, 'solicitudes', solicitudId), sanitized, { merge: true })
       .then(() => {
         const current = inFlightWrites.get(solicitudId);
@@ -173,16 +305,29 @@ function queueFirestoreWrite(solicitudId, payload) {
       })
       .catch((err) => {
         const current = inFlightWrites.get(solicitudId);
-        if (current && current.ts === writeTs) {
-          inFlightWrites.delete(solicitudId);
+        if (err?.code === 'permission-denied' || err?.code === 'invalid-argument') {
+          if (current && current.ts === writeTs) {
+            inFlightWrites.delete(solicitudId);
+          }
+          clearSolicitudPendingSync(solicitudId, Infinity);
+          console.error('[Firestore Queue] Error permanente descartado:', solicitudId, err.code);
+        } else {
+          const nextFailCount = (current?.failCount || 0) + 1;
+          const backoffMs = Math.min(120000, 15000 * Math.pow(2, Math.min(3, nextFailCount - 1)));
+          if (current && current.ts === writeTs) {
+            inFlightWrites.set(solicitudId, {
+              ...current,
+              settled: true,
+              failed: true,
+              failCount: nextFailCount,
+              retryAt: Date.now() + backoffMs
+            });
+          }
+          console.warn('[Firestore Queue] Operación en cola, se sincronizará al recuperar conexión:', solicitudId, err);
         }
-        console.warn('[Firestore Queue] Operación en cola, se sincronizará al recuperar conexión:', solicitudId, err);
       });
   } catch (err) {
-    const current = inFlightWrites.get(solicitudId);
-    if (current && current.ts === writeTs) {
-      inFlightWrites.delete(solicitudId);
-    }
+    inFlightWrites.delete(solicitudId);
     console.warn('[Firestore Queue] Error preparando escritura en cola:', solicitudId, err);
   }
 }
@@ -884,14 +1029,28 @@ export function isDirectDispatch(transfer) {
   return false;
 }
 
+export function isNoAreaValue(areaStr) {
+  const norm = normalizeStr(areaStr);
+  return (
+    !norm ||
+    norm === 'sin area' ||
+    norm === 'general' ||
+    norm === 'sin sub-area' ||
+    norm === 'sin subarea' ||
+    norm === 'ninguna'
+  );
+}
+
 export function getTransferParticipants(transfer) {
   if (!transfer) {
     return {
       recipientSede: '',
+      recipientSedeId: '',
       recipientArea: '',
       recipientAreaId: '',
       recipientUser: '',
       dispatchSede: '',
+      dispatchSedeId: '',
       dispatchArea: '',
       dispatchAreaId: '',
       dispatchUser: '',
@@ -903,6 +1062,7 @@ export function getTransferParticipants(transfer) {
 
   if (isDirect) {
     const recipientSede = (transfer.sucursalReceptora || transfer.sucursalDestino || '').trim();
+    const recipientSedeId = (transfer.sucursalReceptoraId || transfer.sucursalDestinoId || '').trim();
     const recipientArea = (
       transfer.areaReceptora !== undefined && transfer.areaReceptora !== null && transfer.areaReceptora !== ''
         ? transfer.areaReceptora
@@ -912,6 +1072,7 @@ export function getTransferParticipants(transfer) {
     const recipientUser = (transfer.usuarioDestino || '').trim();
 
     const dispatchSede = (transfer.sucursalDespachadora || transfer.sucursalOrigen || '').trim();
+    const dispatchSedeId = (transfer.sucursalDespachadoraId || transfer.sucursalOrigenId || '').trim();
     const dispatchArea = (
       transfer.areaDespachadora !== undefined && transfer.areaDespachadora !== null && transfer.areaDespachadora !== ''
         ? transfer.areaDespachadora
@@ -922,10 +1083,12 @@ export function getTransferParticipants(transfer) {
 
     return {
       recipientSede,
+      recipientSedeId,
       recipientArea,
       recipientAreaId,
       recipientUser,
       dispatchSede,
+      dispatchSedeId,
       dispatchArea,
       dispatchAreaId,
       dispatchUser,
@@ -933,27 +1096,72 @@ export function getTransferParticipants(transfer) {
     };
   } else {
     const recipientSede = (transfer.sucursalOrigen || '').trim();
+    const recipientSedeId = (transfer.sucursalOrigenId || '').trim();
     const recipientArea = (transfer.areaOrigen || '').trim();
     const recipientAreaId = (transfer.areaOrigenId || '').trim();
     const recipientUser = (transfer.usuarioSolicitante || '').trim();
 
     const dispatchSede = (transfer.sucursalDestino || '').trim();
+    const dispatchSedeId = (transfer.sucursalDestinoId || '').trim();
     const dispatchArea = (transfer.areaDestino || '').trim();
     const dispatchAreaId = (transfer.areaDestinoId || '').trim();
     const dispatchUser = (transfer.usuarioDestino || transfer.usuarioDespacho || '').trim();
 
     return {
       recipientSede,
+      recipientSedeId,
       recipientArea,
       recipientAreaId,
       recipientUser,
       dispatchSede,
+      dispatchSedeId,
       dispatchArea,
       dispatchAreaId,
       dispatchUser,
       isDirect: false
     };
   }
+}
+
+/**
+ * Separa de forma consistente las observaciones escritas por quien solicitó el pedido
+ * de las escritas por quien lo despachó o recibió.
+ */
+export function getTransferObservations(transfer) {
+  if (!transfer) {
+    return { requestObs: '', dispatchObs: '', receptionObs: '', isDirect: false };
+  }
+
+  const isDirect = Boolean(transfer.sinSolicitud || transfer.esDespachoDirecto || isDirectDispatch(transfer));
+  const rawReq = transfer.observaciones || transfer.motivo || transfer.notas || '';
+  const trimmedReq = typeof rawReq === 'string' ? rawReq.trim() : String(rawReq || '').trim();
+  const isGenericDirectObs =
+    isDirect &&
+    (!trimmedReq ||
+      trimmedReq === 'Pedido despachado sin haber sido solicitado' ||
+      trimmedReq === 'Pedido despachado sin haber sido solicitado.');
+
+  const requestObs = !isDirect && trimmedReq && !isGenericDirectObs ? trimmedReq : '';
+
+  const rawDisp =
+    transfer.observacionesDespacho ||
+    (isDirect ? (transfer.motivo || transfer.notas || '') : '');
+  const trimmedDisp = typeof rawDisp === 'string' ? rawDisp.trim() : String(rawDisp || '').trim();
+  const isGenericDispObs =
+    isDirect &&
+    (trimmedDisp === 'Pedido despachado sin haber sido solicitado' ||
+      trimmedDisp === 'Pedido despachado sin haber sido solicitado.');
+  const dispatchObs = trimmedDisp && !isGenericDispObs ? trimmedDisp : '';
+
+  const rawRec = transfer.observacionesRecepcion || transfer.reporteDiscrepancias?.observaciones || '';
+  const receptionObs = typeof rawRec === 'string' ? rawRec.trim() : String(rawRec || '').trim();
+
+  return {
+    requestObs,
+    dispatchObs,
+    receptionObs,
+    isDirect
+  };
 }
 
 export function canUserViewInSolicitar(transfer, currentUser) {
@@ -985,22 +1193,37 @@ export function canUserViewInSolicitar(transfer, currentUser) {
   }
 
   const userSede = normalizeStr(currentUser.sede);
+  const userSedeId = (currentUser.sedeId || '').trim();
   const userArea = normalizeStr(currentUser.area);
+  const userAreaId = (currentUser.areaId || '').trim();
 
-  const { recipientSede, recipientArea } = getTransferParticipants(transfer);
+  const { recipientSede, recipientSedeId, recipientArea, recipientAreaId } = getTransferParticipants(transfer);
   const solSede = normalizeStr(recipientSede);
   const solArea = normalizeStr(recipientArea);
 
-  if (!userSede || solSede !== userSede) {
+  const isSedeMatch = (userSede && solSede === userSede) || (userSedeId && recipientSedeId && userSedeId === recipientSedeId);
+  if (!isSedeMatch) {
     if (isRootAdmin && !userSede) return true;
     return false;
   }
 
-  if (solArea && userArea) {
+  if (isNoAreaValue(solArea) && isNoAreaValue(userArea)) {
+    return true;
+  }
+
+  if (isNoAreaValue(solArea) && (!solArea || solArea === 'sin area' || solArea === 'sin sub-area' || solArea === 'sin subarea')) {
+    return true;
+  }
+
+  if (recipientAreaId && userAreaId && recipientAreaId === userAreaId) {
+    return true;
+  }
+
+  if (solArea && userArea && !isNoAreaValue(solArea) && !isNoAreaValue(userArea)) {
     return solArea === userArea || solArea.includes(userArea) || userArea.includes(solArea);
   }
 
-  return true;
+  return !userArea || !solArea;
 }
 
 export function canUserDispatch(transfer, currentUser) {
@@ -1016,11 +1239,13 @@ export function canUserDispatch(transfer, currentUser) {
   if (!uRoles.includes('despachar') && !isRootAdmin) return false;
 
   const userSede = normalizeStr(currentUser.sede);
+  const userSedeId = (currentUser.sedeId || '').trim();
   const userArea = normalizeStr(currentUser.area);
+  const userAreaId = (currentUser.areaId || '').trim();
   const isPatente = userArea.includes('patente');
   const isGenerico = userArea.includes('generic') || userArea.includes('generic');
 
-  const { dispatchSede, dispatchArea, dispatchUser } = getTransferParticipants(transfer);
+  const { dispatchSede, dispatchSedeId, dispatchArea, dispatchAreaId, dispatchUser } = getTransferParticipants(transfer);
 
   if (dispatchUser && dispatchUser.toLowerCase() === username) {
     return true;
@@ -1035,20 +1260,28 @@ export function canUserDispatch(transfer, currentUser) {
 
   const matchesSede = !dSede
     ? (userSede.includes('matriz') || userSede === '' || isRootAdmin)
-    : dSede === userSede;
+    : (dSede === userSede || (userSedeId && dispatchSedeId && userSedeId === dispatchSedeId));
 
   if (!matchesSede) {
     if (isRootAdmin && !userSede) return true;
     return false;
   }
 
-  if (dArea && userArea) {
+  if (isNoAreaValue(dArea) && isNoAreaValue(userArea)) {
+    return true;
+  }
+
+  if (dispatchAreaId && userAreaId && dispatchAreaId === userAreaId) {
+    return true;
+  }
+
+  if (dArea && userArea && !isNoAreaValue(dArea) && !isNoAreaValue(userArea)) {
     if (isPatente) return dArea.includes('patente');
     if (isGenerico) return dArea.includes('generic') || dArea.includes('generic');
     return dArea === userArea || dArea.includes(userArea) || userArea.includes(dArea);
   }
 
-  return true;
+  return !dArea || isNoAreaValue(dArea) || !userArea;
 }
 
 export function canUserReceive(transfer, currentUser) {
@@ -1075,11 +1308,13 @@ export function canUserReceive(transfer, currentUser) {
   }
 
   const userSede = normalizeStr(currentUser.sede);
+  const userSedeId = (currentUser.sedeId || '').trim();
   const userArea = normalizeStr(currentUser.area);
   const userAreaId = (currentUser.areaId || '').trim();
 
   const {
     recipientSede,
+    recipientSedeId,
     recipientArea,
     recipientAreaId,
     recipientUser,
@@ -1095,7 +1330,9 @@ export function canUserReceive(transfer, currentUser) {
     return true;
   }
 
-  const isSedeMatch = (userSede && rSede === userSede) ||
+  const isSedeMatch =
+    (userSede && rSede === userSede) ||
+    (userSedeId && recipientSedeId && userSedeId === recipientSedeId) ||
     (isDirect && userSede && (
       normalizeStr(transfer.sucursalDestino) === userSede ||
       normalizeStr(transfer.sucursalReceptora) === userSede
@@ -1117,7 +1354,20 @@ export function canUserReceive(transfer, currentUser) {
     rSede !== normalizeStr(dispatchSede)
   );
 
-  if (!rArea || !recipientArea || isErroneousSenderAreaFallback) {
+  // Si tanto el pedido como el usuario están "Sin área" / "General" / vacío, comparten recepción en la misma sede
+  if (isNoAreaValue(rArea) && isNoAreaValue(userArea)) {
+    return true;
+  }
+
+  // Si el pedido no tiene un área específica ("Sin área", vacío o fallback erróneo), cualquier receptor válido de esa sede puede recibirlo
+  if (
+    !rArea ||
+    !recipientArea ||
+    rArea === 'sin area' ||
+    rArea === 'sin sub-area' ||
+    rArea === 'sin subarea' ||
+    isErroneousSenderAreaFallback
+  ) {
     return true;
   }
 
@@ -1125,7 +1375,7 @@ export function canUserReceive(transfer, currentUser) {
     return true;
   }
 
-  if (rArea && userArea) {
+  if (rArea && userArea && !isNoAreaValue(rArea) && !isNoAreaValue(userArea)) {
     if (rArea === userArea || rArea.includes(userArea) || userArea.includes(rArea)) {
       return true;
     }
@@ -1172,7 +1422,7 @@ export function canUserViewInRecibirHistory(transfer, currentUser) {
     return true;
   }
 
-  const { recipientSede, recipientArea, recipientUser } = getTransferParticipants(transfer);
+  const { recipientSede, recipientSedeId, recipientArea, recipientAreaId, recipientUser } = getTransferParticipants(transfer);
   if (recipientUser && recipientUser.toLowerCase().trim() === username) {
     return true;
   }
@@ -1182,19 +1432,34 @@ export function canUserViewInRecibirHistory(transfer, currentUser) {
   }
 
   const userSede = normalizeStr(currentUser.sede);
+  const userSedeId = (currentUser.sedeId || '').trim();
   const userArea = normalizeStr(currentUser.area);
+  const userAreaId = (currentUser.areaId || '').trim();
   const rSede = normalizeStr(recipientSede);
   const rArea = normalizeStr(recipientArea);
 
-  if (!userSede || rSede !== userSede) {
+  const isSedeMatch = (userSede && rSede === userSede) || (userSedeId && recipientSedeId && userSedeId === recipientSedeId);
+  if (!isSedeMatch) {
     return false;
   }
 
-  if (rArea && userArea) {
+  if (isNoAreaValue(rArea) && isNoAreaValue(userArea)) {
+    return true;
+  }
+
+  if (!rArea || rArea === 'sin area' || rArea === 'sin sub-area' || rArea === 'sin subarea') {
+    return true;
+  }
+
+  if (recipientAreaId && userAreaId && recipientAreaId === userAreaId) {
+    return true;
+  }
+
+  if (rArea && userArea && !isNoAreaValue(rArea) && !isNoAreaValue(userArea)) {
     return rArea === userArea || rArea.includes(userArea) || userArea.includes(rArea);
   }
 
-  return true;
+  return !userArea;
 }
 
 function getActiveUserForNotifications() {
@@ -1208,6 +1473,143 @@ function getActiveUserForNotifications() {
   return cachedActiveUser || {};
 }
 
+function reconcileRemoteSolicitudes(snap, purgeFn) {
+  const isFromCache = Boolean(snap.metadata?.fromCache);
+  const deletedIds = getDeletedSolicitudesIds();
+  const remoteMap = new Map();
+  const validItems = [];
+  const emptyDraftIds = [];
+
+  snap.docs.forEach((d) => {
+    remoteHasPendingMap.set(d.id, Boolean(d.metadata?.hasPendingWrites));
+    const item = { id: d.id, ...d.data() };
+
+    if (deletedIds.has(item.id)) {
+      if (!isFromCache && isFirebaseConfigured) {
+        deleteDoc(doc(db, 'solicitudes', item.id)).catch(() => {});
+      }
+      return;
+    }
+
+    if (item.estado === 'borrador' && (!item.items || item.items.length === 0)) {
+      emptyDraftIds.push(item.id);
+    } else {
+      remoteMap.set(item.id, item);
+    }
+  });
+
+  if (!isFromCache && emptyDraftIds.length > 0 && typeof purgeFn === 'function') {
+    purgeFn(emptyDraftIds);
+  }
+
+  const localList = getLocalSolicitudes();
+  const localMap = new Map((localList || []).map(s => [s.id, s]));
+  const pendingSyncMap = loadPendingSyncMap();
+
+  remoteMap.forEach((remoteItem, id) => {
+    if (deletedIds.has(id)) return;
+    const localItem = localMap.get(id);
+    if (!localItem) {
+      validItems.push(remoteItem);
+      return;
+    }
+
+    const docHasPending = Boolean(remoteHasPendingMap.get(id));
+    const localWeight = STATUS_WEIGHT[localItem.estado] || 0;
+    const remoteWeight = STATUS_WEIGHT[remoteItem.estado] || 0;
+
+    if (localWeight > remoteWeight) {
+      const merged = {
+        ...remoteItem,
+        ...localItem,
+        solicitada: Boolean(localItem.solicitada || remoteItem.solicitada),
+        solicitado: Boolean(localItem.solicitado || remoteItem.solicitado),
+        atendida: Boolean(localItem.atendida || remoteItem.atendida),
+        atendido: Boolean(localItem.atendido || remoteItem.atendido),
+        despachada: Boolean(localItem.despachada || remoteItem.despachada),
+        despachado: Boolean(localItem.despachado || remoteItem.despachado),
+        recibida: Boolean(localItem.recibida || remoteItem.recibida),
+        recibido: Boolean(localItem.recibido || remoteItem.recibido)
+      };
+      validItems.push(merged);
+      if (!isFromCache && !docHasPending && isFirebaseConfigured && !isWriteInFlight(id)) {
+        queueFirestoreWrite(id, merged);
+      }
+    } else if (localWeight === remoteWeight && pendingSyncMap.has(id)) {
+      if (!isFromCache && !docHasPending && isOrderSyncedWithRemote(localItem, remoteItem)) {
+        inFlightWrites.delete(id);
+        clearSolicitudPendingSync(id, Infinity);
+        validItems.push(remoteItem);
+      } else {
+        const mergedPending = {
+          ...remoteItem,
+          ...localItem,
+          ...(Array.isArray(localItem.items) ? { items: localItem.items } : {})
+        };
+        validItems.push(mergedPending);
+        if (!isFromCache && !docHasPending && isFirebaseConfigured && !isWriteInFlight(id)) {
+          queueFirestoreWrite(id, mergedPending);
+        }
+      }
+    } else if (localWeight === remoteWeight) {
+      const localRecTime = new Date(localItem?.recepcionProgreso?.updatedAt || 0).getTime();
+      const remoteRecTime = new Date(remoteItem?.recepcionProgreso?.updatedAt || 0).getTime();
+      const keepLocalRecepcion = Boolean(localItem?.recepcionProgreso) && localRecTime >= remoteRecTime;
+
+      const mergedItems = (remoteItem.items || localItem.items || []).map((rItem, idx) => {
+        const lItem = localItem.items?.[idx];
+        if (!lItem) return rItem;
+        return {
+          ...rItem,
+          solicitado: lItem.solicitado !== undefined ? (lItem.solicitado || rItem.solicitado) : rItem.solicitado,
+          atendido: lItem.atendido !== undefined ? (lItem.atendido || rItem.atendido) : rItem.atendido,
+          despachado: lItem.despachado !== undefined ? (lItem.despachado || rItem.despachado) : rItem.despachado,
+          recibido: lItem.recibido !== undefined ? (lItem.recibido || rItem.recibido) : rItem.recibido,
+          cantidadRecibida: lItem.cantidadRecibida !== undefined ? lItem.cantidadRecibida : rItem.cantidadRecibida,
+          cantidadDespachada: lItem.cantidadDespachada !== undefined ? lItem.cantidadDespachada : rItem.cantidadDespachada,
+          observacionRecepcion: lItem.observacionRecepcion !== undefined ? lItem.observacionRecepcion : rItem.observacionRecepcion
+        };
+      });
+
+      const merged = {
+        ...remoteItem,
+        solicitada: localItem.solicitada !== undefined ? (localItem.solicitada || remoteItem.solicitada) : remoteItem.solicitada,
+        solicitado: localItem.solicitado !== undefined ? (localItem.solicitado || remoteItem.solicitado) : remoteItem.solicitado,
+        atendida: localItem.atendida !== undefined ? (localItem.atendida || remoteItem.atendida) : remoteItem.atendida,
+        atendido: localItem.atendido !== undefined ? (localItem.atendido || remoteItem.atendido) : remoteItem.atendido,
+        despachada: localItem.despachada !== undefined ? (localItem.despachada || remoteItem.despachada) : remoteItem.despachada,
+        despachado: localItem.despachado !== undefined ? (localItem.despachado || remoteItem.despachado) : remoteItem.despachado,
+        recibida: localItem.recibida !== undefined ? (localItem.recibida || remoteItem.recibida) : remoteItem.recibida,
+        recibido: localItem.recibido !== undefined ? (localItem.recibido || remoteItem.recibido) : remoteItem.recibido,
+        enTransito: localItem.enTransito !== undefined ? localItem.enTransito : remoteItem.enTransito,
+        items: mergedItems,
+        recepcionProgreso: keepLocalRecepcion ? localItem.recepcionProgreso : (remoteItem.recepcionProgreso || localItem.recepcionProgreso)
+      };
+      validItems.push(merged);
+    } else {
+      if (pendingSyncMap.has(id)) {
+        inFlightWrites.delete(id);
+        clearSolicitudPendingSync(id, Infinity);
+      }
+      validItems.push(remoteItem);
+    }
+  });
+
+  localMap.forEach((localItem, id) => {
+    if (deletedIds.has(id)) return;
+    if (!remoteMap.has(id)) {
+      if (localItem.estado !== 'borrador' || pendingSyncMap.has(id)) {
+        validItems.push(localItem);
+        if (!isFromCache && isFirebaseConfigured && !pendingDraftTimers.has(id) && !isWriteInFlight(id)) {
+          queueFirestoreWrite(id, localItem);
+        }
+      }
+    }
+  });
+
+  return { isFromCache, validItems };
+}
+
 function ensureGlobalSolicitudesSubscription() {
   if (globalSolicitudesUnsub || !isFirebaseConfigured) return;
 
@@ -1215,6 +1617,7 @@ function ensureGlobalSolicitudesSubscription() {
     const q = query(collection(db, 'solicitudes'), orderBy('fecha', 'desc'));
     globalSolicitudesUnsub = onSnapshot(
       q,
+      { includeMetadataChanges: true },
       (snap) => {
         if (isInitialSolicitudesLoad) {
           snap.docs.forEach(d => {
@@ -1318,126 +1721,8 @@ function ensureGlobalSolicitudesSubscription() {
           });
         }
 
-        const deletedIds = getDeletedSolicitudesIds();
-        const rawItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-        const remoteMap = new Map();
-        const validItems = [];
-        const emptyDraftIds = [];
-
-        for (const item of rawItems) {
-          if (deletedIds.has(item.id)) {
-            if (isFirebaseConfigured) {
-              deleteDoc(doc(db, 'solicitudes', item.id)).catch(() => {});
-            }
-            continue;
-          }
-
-          if (item.estado === 'borrador' && (!item.items || item.items.length === 0)) {
-            emptyDraftIds.push(item.id);
-          } else {
-            remoteMap.set(item.id, item);
-          }
-        }
-
-        if (emptyDraftIds.length > 0) {
-          transferService.purgeEmptyDrafts(emptyDraftIds);
-        }
-
-        const localList = getLocalSolicitudes();
-        const localMap = new Map((localList || []).map(s => [s.id, s]));
-        const pendingSyncMap = loadPendingSyncMap();
-
-        remoteMap.forEach((remoteItem, id) => {
-          if (deletedIds.has(id)) return;
-          const localItem = localMap.get(id);
-          if (!localItem) {
-            validItems.push(remoteItem);
-            return;
-          }
-
-          const localWeight = STATUS_WEIGHT[localItem.estado] || 0;
-          const remoteWeight = STATUS_WEIGHT[remoteItem.estado] || 0;
-
-          if (localWeight > remoteWeight) {
-            const merged = {
-              ...remoteItem,
-              ...localItem,
-              solicitada: Boolean(localItem.solicitada || remoteItem.solicitada),
-              solicitado: Boolean(localItem.solicitado || remoteItem.solicitado),
-              atendida: Boolean(localItem.atendida || remoteItem.atendida),
-              atendido: Boolean(localItem.atendido || remoteItem.atendido),
-              despachada: Boolean(localItem.despachada || remoteItem.despachada),
-              despachado: Boolean(localItem.despachado || remoteItem.despachado),
-              recibida: Boolean(localItem.recibida || remoteItem.recibida),
-              recibido: Boolean(localItem.recibido || remoteItem.recibido)
-            };
-            validItems.push(merged);
-            if (isFirebaseConfigured && !isWriteInFlight(id)) {
-              queueFirestoreWrite(id, merged);
-            }
-          } else if (localWeight === remoteWeight && pendingSyncMap.has(id)) {
-            const mergedPending = {
-              ...remoteItem,
-              ...localItem,
-              ...(Array.isArray(localItem.items) ? { items: localItem.items } : {})
-            };
-            validItems.push(mergedPending);
-            if (isFirebaseConfigured && !isWriteInFlight(id)) {
-              queueFirestoreWrite(id, mergedPending);
-            }
-          } else if (localWeight === remoteWeight) {
-            const localRecTime = new Date(localItem?.recepcionProgreso?.updatedAt || 0).getTime();
-            const remoteRecTime = new Date(remoteItem?.recepcionProgreso?.updatedAt || 0).getTime();
-            const keepLocalRecepcion = Boolean(localItem?.recepcionProgreso) && localRecTime >= remoteRecTime;
-
-            const mergedItems = (remoteItem.items || localItem.items || []).map((rItem, idx) => {
-              const lItem = localItem.items?.[idx];
-              if (!lItem) return rItem;
-              return {
-                ...rItem,
-                solicitado: lItem.solicitado !== undefined ? (lItem.solicitado || rItem.solicitado) : rItem.solicitado,
-                atendido: lItem.atendido !== undefined ? (lItem.atendido || rItem.atendido) : rItem.atendido,
-                despachado: lItem.despachado !== undefined ? (lItem.despachado || rItem.despachado) : rItem.despachado,
-                recibido: lItem.recibido !== undefined ? (lItem.recibido || rItem.recibido) : rItem.recibido,
-                cantidadRecibida: lItem.cantidadRecibida !== undefined ? lItem.cantidadRecibida : rItem.cantidadRecibida,
-                cantidadDespachada: lItem.cantidadDespachada !== undefined ? lItem.cantidadDespachada : rItem.cantidadDespachada,
-                observacionRecepcion: lItem.observacionRecepcion !== undefined ? lItem.observacionRecepcion : rItem.observacionRecepcion
-              };
-            });
-
-            const merged = {
-              ...remoteItem,
-              solicitada: localItem.solicitada !== undefined ? (localItem.solicitada || remoteItem.solicitada) : remoteItem.solicitada,
-              solicitado: localItem.solicitado !== undefined ? (localItem.solicitado || remoteItem.solicitado) : remoteItem.solicitado,
-              atendida: localItem.atendida !== undefined ? (localItem.atendida || remoteItem.atendida) : remoteItem.atendida,
-              atendido: localItem.atendido !== undefined ? (localItem.atendido || remoteItem.atendido) : remoteItem.atendido,
-              despachada: localItem.despachada !== undefined ? (localItem.despachada || remoteItem.despachada) : remoteItem.despachada,
-              despachado: localItem.despachado !== undefined ? (localItem.despachado || remoteItem.despachado) : remoteItem.despachado,
-              recibida: localItem.recibida !== undefined ? (localItem.recibida || remoteItem.recibida) : remoteItem.recibida,
-              recibido: localItem.recibido !== undefined ? (localItem.recibido || remoteItem.recibido) : remoteItem.recibido,
-              enTransito: localItem.enTransito !== undefined ? localItem.enTransito : remoteItem.enTransito,
-              items: mergedItems,
-              recepcionProgreso: keepLocalRecepcion ? localItem.recepcionProgreso : (remoteItem.recepcionProgreso || localItem.recepcionProgreso)
-            };
-            validItems.push(merged);
-          } else {
-            if (pendingSyncMap.has(id)) {
-              clearSolicitudPendingSync(id, Infinity);
-            }
-            validItems.push(remoteItem);
-          }
-        });
-
-        localMap.forEach((localItem, id) => {
-          if (deletedIds.has(id)) return;
-          if (!remoteMap.has(id)) {
-            if (localItem.estado !== 'borrador' || pendingSyncMap.has(id)) {
-              validItems.push(localItem);
-              if (isFirebaseConfigured && !isWriteInFlight(id)) {
-                queueFirestoreWrite(id, localItem);
-              }
-            }
-          }
+        const { isFromCache, validItems } = reconcileRemoteSolicitudes(snap, (ids) => {
+          transferService.purgeEmptyDrafts(ids);
         });
 
         cachedSolicitudesList = validItems;
@@ -1451,7 +1736,7 @@ function ensureGlobalSolicitudesSubscription() {
           }
         });
 
-        if (!snap.metadata?.fromCache) {
+        if (!isFromCache) {
           transferService.syncOfflineOrders();
         }
       },
@@ -1465,7 +1750,6 @@ function ensureGlobalSolicitudesSubscription() {
         });
       }
     );
-    transferService.syncOfflineOrders();
   } catch (err) {
     console.warn('Error iniciando suscripción global de solicitudes en Firebase:', err);
   }
@@ -1488,10 +1772,14 @@ export const transferService = {
     cachedSolicitudesList = null;
     cachedActiveUser = null;
     knownDocStates.clear();
+    remoteHasPendingMap.clear();
+    pendingDraftTimers.forEach((timerId) => clearTimeout(timerId));
+    pendingDraftTimers.clear();
   },
 
   async deleteEmptyDraft(solicitudId) {
     if (!solicitudId) return;
+    cancelDraftFirestoreWrite(solicitudId);
     markSolicitudAsDeleted(solicitudId);
     inFlightWrites.delete(solicitudId);
     clearSolicitudPendingSync(solicitudId, Infinity);
@@ -1509,6 +1797,7 @@ export const transferService = {
   async purgeEmptyDrafts(ids) {
     if (!ids || ids.length === 0) return;
     ids.forEach(id => {
+      cancelDraftFirestoreWrite(id);
       markSolicitudAsDeleted(id);
       inFlightWrites.delete(id);
       clearSolicitudPendingSync(id, Infinity);
@@ -1535,124 +1824,18 @@ export const transferService = {
     if (isFirebaseConfigured) {
       let timeoutId = null;
       try {
-        const deletedIds = getDeletedSolicitudesIds();
         const q = query(collection(db, 'solicitudes'), orderBy('fecha', 'desc'));
         const timeoutPromise = new Promise((_, reject) => {
           timeoutId = setTimeout(() => reject(new Error('FIREBASE_REFRESH_TIMEOUT')), 4500);
         });
         const snap = await Promise.race([getDocs(q), timeoutPromise]);
-        const rawItems = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-
-        const remoteMap = new Map();
-        const validItems = [];
-        const emptyDraftIds = [];
-        for (const item of rawItems) {
-          if (deletedIds.has(item.id)) {
-            deleteDoc(doc(db, 'solicitudes', item.id)).catch(() => {});
-            continue;
-          }
-          if (item.estado === 'borrador' && (!item.items || item.items.length === 0)) {
-            emptyDraftIds.push(item.id);
-          } else {
-            remoteMap.set(item.id, item);
-          }
-        }
-
-        if (emptyDraftIds.length > 0) {
-          this.purgeEmptyDrafts(emptyDraftIds);
-        }
-
-        const localList = getLocalSolicitudes();
-        const localMap = new Map((localList || []).map(s => [s.id, s]));
-        const pendingSyncMap = loadPendingSyncMap();
-
-        remoteMap.forEach((remoteItem, id) => {
-          if (deletedIds.has(id)) return;
-          const localItem = localMap.get(id);
-          if (!localItem) {
-            validItems.push(remoteItem);
-            return;
-          }
-
-          const localWeight = STATUS_WEIGHT[localItem.estado] || 0;
-          const remoteWeight = STATUS_WEIGHT[remoteItem.estado] || 0;
-
-          if (localWeight > remoteWeight) {
-            const merged = {
-              ...remoteItem,
-              ...localItem,
-              solicitada: Boolean(localItem.solicitada || remoteItem.solicitada),
-              solicitado: Boolean(localItem.solicitado || remoteItem.solicitado),
-              atendida: Boolean(localItem.atendida || remoteItem.atendida),
-              atendido: Boolean(localItem.atendido || remoteItem.atendido),
-              despachada: Boolean(localItem.despachada || remoteItem.despachada),
-              despachado: Boolean(localItem.despachado || remoteItem.despachado),
-              recibida: Boolean(localItem.recibida || remoteItem.recibida),
-              recibido: Boolean(localItem.recibido || remoteItem.recibido)
-            };
-            validItems.push(merged);
-            if (!isWriteInFlight(id)) {
-              queueFirestoreWrite(id, merged);
-            }
-          } else if (localWeight === remoteWeight && pendingSyncMap.has(id)) {
-            const mergedPending = {
-              ...remoteItem,
-              ...localItem,
-              ...(Array.isArray(localItem.items) ? { items: localItem.items } : {})
-            };
-            validItems.push(mergedPending);
-            if (!isWriteInFlight(id)) {
-              queueFirestoreWrite(id, mergedPending);
-            }
-          } else if (localWeight === remoteWeight) {
-            const localRecTime = new Date(localItem?.recepcionProgreso?.updatedAt || 0).getTime();
-            const remoteRecTime = new Date(remoteItem?.recepcionProgreso?.updatedAt || 0).getTime();
-            const keepLocalRecepcion = Boolean(localItem?.recepcionProgreso) && localRecTime >= remoteRecTime;
-
-            const mergedItems = (remoteItem.items || localItem.items || []).map((rItem, idx) => {
-              const lItem = localItem.items?.[idx];
-              if (!lItem) return rItem;
-              return {
-                ...rItem,
-                solicitado: lItem.solicitado !== undefined ? (lItem.solicitado || rItem.solicitado) : rItem.solicitado,
-                atendido: lItem.atendido !== undefined ? (lItem.atendido || rItem.atendido) : rItem.atendido,
-                despachado: lItem.despachado !== undefined ? (lItem.despachado || rItem.despachado) : rItem.despachado,
-                recibido: lItem.recibido !== undefined ? (lItem.recibido || rItem.recibido) : rItem.recibido,
-                cantidadRecibida: lItem.cantidadRecibida !== undefined ? lItem.cantidadRecibida : rItem.cantidadRecibida,
-                cantidadDespachada: lItem.cantidadDespachada !== undefined ? lItem.cantidadDespachada : rItem.cantidadDespachada,
-                observacionRecepcion: lItem.observacionRecepcion !== undefined ? lItem.observacionRecepcion : rItem.observacionRecepcion
-              };
-            });
-
-            const merged = {
-              ...remoteItem,
-              items: mergedItems,
-              recepcionProgreso: keepLocalRecepcion ? localItem.recepcionProgreso : (remoteItem.recepcionProgreso || localItem.recepcionProgreso)
-            };
-            validItems.push(merged);
-          } else {
-            if (pendingSyncMap.has(id)) {
-              clearSolicitudPendingSync(id, Infinity);
-            }
-            validItems.push(remoteItem);
-          }
-        });
-
-        localMap.forEach((localItem, id) => {
-          if (deletedIds.has(id)) return;
-          if (!remoteMap.has(id)) {
-            if (localItem.estado !== 'borrador' || pendingSyncMap.has(id)) {
-              validItems.push(localItem);
-              if (!isWriteInFlight(id)) {
-                queueFirestoreWrite(id, localItem);
-              }
-            }
-          }
+        const { isFromCache, validItems } = reconcileRemoteSolicitudes(snap, (ids) => {
+          this.purgeEmptyDrafts(ids);
         });
 
         cachedSolicitudesList = validItems;
         saveLocalSolicitudes(validItems);
-        if (!snap.metadata?.fromCache) {
+        if (!isFromCache) {
           this.syncOfflineOrders();
         }
         return validItems;
@@ -1773,7 +1956,7 @@ export const transferService = {
       catalogService.saveBatchToCleanCatalog(docData.items).catch(() => {});
     }
 
-    queueFirestoreWrite(docData.id, docData);
+    scheduleDraftFirestoreWrite(docData.id, docData);
 
     return docData;
   },
@@ -2106,11 +2289,15 @@ export const transferService = {
         updateData.usuarioDespacho = dispatchDetails.usuarioDespachador;
         updateData.usuarioAtencion = dispatchDetails.usuarioDespachador;
       }
-      if (dispatchDetails.observacionesDespacho) {
-        updateData.observaciones = dispatchDetails.observacionesDespacho;
-        updateData.motivo = dispatchDetails.observacionesDespacho;
+      if (dispatchDetails.observacionesDespacho !== undefined) {
+        updateData.observacionesDespacho = String(dispatchDetails.observacionesDespacho || '').trim();
+      }
+      if (Array.isArray(dispatchDetails.pocaExistencia)) {
+        updateData.pocaExistencia = dispatchDetails.pocaExistencia;
       }
     }
+
+    cancelPocaFirestoreWrite(solicitudId);
 
     const fullPayload = existing ? { ...existing, ...updateData } : { id: solicitudId, ...updateData };
     const updatedList = list.some(s => s.id === solicitudId)
@@ -2179,6 +2366,7 @@ export const transferService = {
       sinSolicitud: true,
       esDespachoDirecto: true,
       observaciones: dispatchData.observaciones || 'Pedido despachado sin haber sido solicitado',
+      observacionesDespacho: String(dispatchData.observacionesDespacho || dispatchData.motivo || dispatchData.notas || '').trim(),
       motivo: dispatchData.motivo || dispatchData.observaciones || '',
       notas: dispatchData.notas || '',
       fecha: nowIso,
@@ -2215,7 +2403,7 @@ export const transferService = {
       catalogService.saveBatchToCleanCatalog(docData.items).catch(() => {});
     }
 
-    queueFirestoreWrite(docData.id, docData);
+    scheduleDraftFirestoreWrite(docData.id, docData);
 
     return docData;
   },
@@ -2271,6 +2459,7 @@ export const transferService = {
       sinSolicitud: true,
       esDespachoDirecto: true,
       observaciones: draft.observaciones || 'Pedido despachado sin haber sido solicitado',
+      observacionesDespacho: String(draft.observacionesDespacho || draft.motivo || draft.notas || '').trim(),
       notas: draft.notas || '',
       fecha: draft.fecha || new Date().toISOString(),
       items: (draft.items || []).map(item => ({
@@ -2300,22 +2489,84 @@ export const transferService = {
     }
     saveLocalSolicitudes(updated);
 
-    queueFirestoreWrite(docData.id, docData);
+    scheduleDraftFirestoreWrite(docData.id, docData);
 
     return docData;
   },
 
   async updateFolio(solicitudId, folio) {
     if (!solicitudId) return;
-    const updateData = { folio: folio || '' };
+    const cleanFolio = folio || '';
+    const updateData = { folio: cleanFolio };
 
     const list = getLocalSolicitudes();
     const existing = list.find(s => s.id === solicitudId);
+    if (existing && (existing.folio || '') === cleanFolio) {
+      return true;
+    }
     saveLocalSolicitudes(list.map(s => s.id === solicitudId ? { ...s, ...updateData } : s));
 
     const fullPayload = existing ? { ...existing, ...updateData } : { id: solicitudId, ...updateData };
     queueFirestoreWrite(solicitudId, fullPayload);
     return true;
+  },
+
+  async updateDispatchObservaciones(solicitudId, observacionesDespacho) {
+    if (!solicitudId) return;
+    const cleanObs = String(observacionesDespacho || '');
+    const updateData = { observacionesDespacho: cleanObs };
+
+    const list = getLocalSolicitudes();
+    const existing = list.find(s => s.id === solicitudId);
+    if (existing && (existing.observacionesDespacho || '') === cleanObs) {
+      return true;
+    }
+    saveLocalSolicitudes(list.map(s => s.id === solicitudId ? { ...s, ...updateData } : s));
+
+    const fullPayload = existing ? { ...existing, ...updateData } : { id: solicitudId, ...updateData };
+    queueFirestoreWrite(solicitudId, fullPayload);
+    return true;
+  },
+
+  async updatePocaExistencia(solicitudId, pocaExistencia = [], options = {}) {
+    if (!solicitudId) return false;
+    const normalized = Array.isArray(pocaExistencia) ? pocaExistencia : [];
+    const list = getLocalSolicitudes();
+    const existing = list.find(s => s.id === solicitudId);
+
+    const prevSig = JSON.stringify((existing?.pocaExistencia || []).map(i => String(i?.codigo || '')));
+    const nextSig = JSON.stringify(normalized.map(i => String(i?.codigo || '')));
+    if (prevSig === nextSig && !options?.flush) {
+      return true;
+    }
+
+    const updatedOrder = existing
+      ? { ...existing, pocaExistencia: normalized }
+      : { id: solicitudId, pocaExistencia: normalized };
+    saveLocalSolicitudes(
+      existing
+        ? list.map(s => s.id === solicitudId ? updatedOrder : s)
+        : [updatedOrder, ...list]
+    );
+
+    if (options?.flush) {
+      cancelPocaFirestoreWrite(solicitudId);
+      queueFirestoreWrite(solicitudId, updatedOrder);
+    } else {
+      schedulePocaFirestoreWrite(solicitudId);
+    }
+    return true;
+  },
+
+  flushPocaExistenciaWrite(solicitudId) {
+    if (!solicitudId) return;
+    if (pendingPocaTimers.has(solicitudId)) {
+      cancelPocaFirestoreWrite(solicitudId);
+      const localLatest = getLocalSolicitudes().find(s => s.id === solicitudId);
+      if (localLatest) {
+        queueFirestoreWrite(solicitudId, localLatest);
+      }
+    }
   },
 
   async updateReceivingProgress(solicitudId, progressData = {}) {
@@ -2728,6 +2979,7 @@ export const transferService = {
       }
     }
 
+    cancelDraftFirestoreWrite(solicitudId);
     markSolicitudAsDeleted(solicitudId);
     inFlightWrites.delete(solicitudId);
     clearSolicitudPendingSync(solicitudId, Infinity);
@@ -2922,7 +3174,6 @@ export const transferService = {
     if (!isFirebaseConfigured) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const force = Boolean(options?.force);
-    const inFlightWindowMs = force ? 1200 : IN_FLIGHT_WRITE_TIMEOUT_MS;
     try {
       const localList = getLocalSolicitudes();
       const localById = new Map((localList || []).map(s => [s.id, s]));
@@ -2943,8 +3194,14 @@ export const transferService = {
           clearSolicitudPendingSync(id, Infinity);
           return;
         }
-        if (!isWriteInFlight(id, inFlightWindowMs)) {
-          queueFirestoreWrite(id, order);
+        if (pendingDraftTimers.has(id)) {
+          return;
+        }
+        if (remoteHasPendingMap.get(id) === true) {
+          return;
+        }
+        if (!isWriteInFlight(id, IN_FLIGHT_WRITE_TIMEOUT_MS, force)) {
+          queueFirestoreWrite(id, order, { force });
         }
       });
 

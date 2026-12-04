@@ -358,8 +358,6 @@ export function DespachoDirectoModal({
         ? `${observacionBase}: ${notasAdicionales.trim()}`
         : observacionBase;
 
-      catalogService.saveBatchToCleanCatalog(packedItems);
-
       const saved = await transferService.saveDirectDispatchDraft({
         id: currentDraftId,
         folio: fullFolio,
@@ -386,6 +384,7 @@ export function DespachoDirectoModal({
         usuarioDespacho: currentUser?.username || 'Bodega',
         usuarioAtencion: currentUser?.username || 'Bodega',
         observaciones: observacionFinal,
+        observacionesDespacho: notasAdicionales.trim(),
         motivo: notasAdicionales.trim(),
         notas: notasAdicionales.trim(),
         items: packedItems
@@ -627,7 +626,6 @@ export function DespachoDirectoModal({
     try {
       setIsSubmitting(true);
       setErrorMsg('');
-      catalogService.saveBatchToCleanCatalog(packedItems).catch(() => {});
       const newDispatch = await transferService.createDirectDispatch({
         id: currentDraftId,
         folio: fullFolio,
@@ -654,6 +652,7 @@ export function DespachoDirectoModal({
         usuarioAtencion: currentUser?.username || 'Bodega',
         esTransferenciaInterna: isTargetDirectOwnSede,
         observaciones: observacionFinal,
+        observacionesDespacho: notasAdicionales.trim(),
         motivo: notasAdicionales.trim(),
         notas: notasAdicionales.trim(),
         items: packedItems
@@ -878,15 +877,29 @@ export function DespachoDirectoModal({
 
             </div>
 
-            <div>
+            <div className="space-y-1">
               <FloatingInput
-                label="Notas o Comentarios Adicionales (Opcional)"
+                label="Observaciones del Despacho (Opcional)"
+                multiline
+                rows={3}
+                maxLength={1000}
                 value={notasAdicionales}
-                onChange={(e) => setNotasAdicionales(e.target.value)}
+                onChange={(e) => setNotasAdicionales(e.target.value.slice(0, 1000))}
                 disabled={isSubmitting}
                 placeholder="Ej. Envío de apoyo por alta demanda, sustitución de lote..."
                 icon={FileText}
               />
+              <div className="flex justify-end px-1">
+                <span className={`text-[10px] font-mono font-semibold ${
+                  notasAdicionales.length >= 1000
+                    ? 'text-red-500 dark:text-red-400'
+                    : notasAdicionales.length >= 900
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-slate-400 dark:text-slate-500'
+                }`}>
+                  {notasAdicionales.length} / 1000
+                </span>
+              </div>
             </div>
 
             <div className="space-y-3 pt-2 border-t border-slate-100">

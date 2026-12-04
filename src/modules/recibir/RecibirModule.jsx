@@ -18,7 +18,8 @@ import {
   History,
   Clock,
   Loader2,
-  ChevronDown
+  ChevronDown,
+  Search
 } from 'lucide-react';
 import {
   transferService,
@@ -26,6 +27,7 @@ import {
   canUserReceive,
   canUserViewInRecibirHistory,
   formatOrderRequestedBy,
+  getTransferObservations,
   TransferDetailModal,
   playCheckSound,
   playOrderSuccessSound
@@ -98,8 +100,8 @@ function getProgressFromOrder(order) {
   if (order.items && Array.isArray(order.items)) {
     order.items.forEach((item, idx) => {
       const dispatched = getDispatchedQty(item);
-      if (checked[idx] === undefined && item.recibido !== undefined) {
-        checked[idx] = Boolean(item.recibido);
+      if (checked[idx] === undefined) {
+        checked[idx] = item.recibido !== undefined ? Boolean(item.recibido) : true;
       }
       if (observations[idx] === undefined && item.observacionRecepcion) {
         observations[idx] = item.observacionRecepcion;
@@ -118,8 +120,8 @@ function getProgressFromOrder(order) {
   if (order.resolucionFaltantes?.itemsResolucion && Array.isArray(order.resolucionFaltantes.itemsResolucion)) {
     order.resolucionFaltantes.itemsResolucion.filter(i => i.despachado).forEach((item, idx) => {
       const dispatched = getExpectedNewFaltanteQty(item, order);
-      if (checkedFaltantes[idx] === undefined && item.recibido !== undefined) {
-        checkedFaltantes[idx] = Boolean(item.recibido);
+      if (checkedFaltantes[idx] === undefined) {
+        checkedFaltantes[idx] = item.recibido !== undefined ? Boolean(item.recibido) : true;
       }
       if (faltantesQtys[idx] === undefined || !checkedFaltantes[idx]) {
         const itemRec = Number(item.cantidadRecibida);
@@ -154,10 +156,11 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
     return list.filter(s => canUserViewInRecibirHistory(s, currentUser));
   });
 
-  const [activeTab, setActiveTab] = useState(() => {
-    return localStorage.getItem('erp_recibir_active_tab') || 'recibir';
-  });
+  const [activeTab, setActiveTab] = useState('recibir');
 
+  const [recibirSearch, setRecibirSearch] = useState('');
+  const [recibirSenderFilter, setRecibirSenderFilter] = useState('');
+  const [receptionProductSearch, setReceptionProductSearch] = useState('');
   const [historySearch, setHistorySearch] = useState('');
   const [historyLimit, setHistoryLimit] = useState(15);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState(false);
@@ -192,6 +195,47 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
     });
   };
 
+  const getOrderSenderLabel = useCallback((sol) => {
+    const base = String(sol?.sucursalDestino || sol?.usuarioDestino || 'Bodega').trim();
+    const area = String(sol?.areaDestino || '').trim();
+    return area ? `${base} (${area})` : base;
+  }, []);
+
+  const recibirSenderOptions = useMemo(() => {
+    const counts = new Map();
+    solicitudes.forEach((sol) => {
+      const label = getOrderSenderLabel(sol);
+      counts.set(label, (counts.get(label) || 0) + 1);
+    });
+    return Array.from(counts.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => a.label.localeCompare(b.label, 'es'));
+  }, [solicitudes, getOrderSenderLabel]);
+
+  const filteredRecibirSolicitudes = useMemo(() => {
+    const q = recibirSearch.toLowerCase().trim();
+    return solicitudes.filter((sol) => {
+      const senderLabel = getOrderSenderLabel(sol);
+      if (recibirSenderFilter && senderLabel !== recibirSenderFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const folio = (sol.resolucionFaltantes?.folioEnvio || sol.folio || formatTransferFolio(sol) || '').toLowerCase();
+      const solicitante = (sol.usuarioSolicitante || '').toLowerCase();
+      const { dispatchObs } = getTransferObservations(sol);
+      const matchesText =
+        folio.includes(q) ||
+        senderLabel.toLowerCase().includes(q) ||
+        solicitante.includes(q) ||
+        dispatchObs.toLowerCase().includes(q);
+      if (matchesText) return true;
+      return sol.items?.some(it =>
+        (it.descripcion || '').toLowerCase().includes(q) ||
+        (it.codigo || '').toLowerCase().includes(q)
+      );
+    });
+  }, [solicitudes, recibirSenderFilter, recibirSearch, getOrderSenderLabel]);
+
   const sortedHistory = useMemo(() => {
     return [...historialList].sort((a, b) => {
       const dateA = new Date(a.fechaRecepcion || a.reporteDiscrepancias?.fecha || a.fechaDespacho || a.fecha || 0).getTime();
@@ -209,13 +253,14 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
       const origen = (sol.sucursalDestino || sol.usuarioDestino || 'Bodega').toLowerCase();
       const areaOrigen = (sol.areaDestino || '').toLowerCase();
       const receptor = (sol.usuarioReceptor || sol.usuarioRecepcion || sol.reporteDiscrepancias?.usuarioReceptor || '').toLowerCase();
-      const obs = (sol.observaciones || '').toLowerCase();
+      const { dispatchObs, receptionObs } = getTransferObservations(sol);
       const matchesText =
         folio.includes(q) ||
         origen.includes(q) ||
         areaOrigen.includes(q) ||
         receptor.includes(q) ||
-        obs.includes(q);
+        dispatchObs.toLowerCase().includes(q) ||
+        receptionObs.toLowerCase().includes(q);
       if (matchesText) return true;
 
       return sol.items?.some(it => {
@@ -392,6 +437,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
       setNewFaltanteObservations(prog.faltanteObservations || {});
       setActiveObservationIndex(null);
       setActiveFaltanteObservationIndex(null);
+      setReceptionProductSearch('');
       if (sol && sol.id) {
         sessionStorage.setItem('erp_recibir_order_id', sol.id);
       } else {
@@ -412,6 +458,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
       setNewFaltanteObservations({});
       setActiveObservationIndex(null);
       setActiveFaltanteObservationIndex(null);
+      setReceptionProductSearch('');
       sessionStorage.removeItem('erp_recibir_order_id');
     }, { direction: 'back' });
   };
@@ -823,7 +870,8 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
         }
       });
 
-      await transferService.receiveWithDiscrepancies(selectedOrder.id, {
+      const reportedOrderId = selectedOrder.id;
+      await transferService.receiveWithDiscrepancies(reportedOrderId, {
         discrepancias: summaryData.discrepancias,
         observaciones: summaryData.observaciones,
         usuarioReceptor: currentUser?.username || 'sucursal',
@@ -837,8 +885,10 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
         }))
       });
       playOrderSuccessSound();
+      const updatedOrder = transferService.getLocalSolicitudes().find(s => s.id === reportedOrderId) || selectedOrder;
       setIsDiscrepancyModalOpen(false);
       closeOrder();
+      setDetailSolicitud(updatedOrder);
     } finally {
       isSubmittingRef.current = false;
     }
@@ -1013,9 +1063,55 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
       {!selectedOrder ? (
         activeTab === 'recibir' ? (
           <div key="entrantes-list" className="space-y-4 animate-fade-in">
-          <h3 className="text-sm font-bold text-slate-900 tracking-tight">
-            Transferencias Entrantes ({solicitudes.length})
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-slate-900 tracking-tight">
+              Transferencias Entrantes ({filteredRecibirSolicitudes.length}{recibirSenderFilter || recibirSearch ? ` de ${solicitudes.length}` : ''})
+            </h3>
+          </div>
+
+          {solicitudes.length > 0 && (
+            <div className="space-y-2.5">
+              <MarqueeSearchInput
+                label="Buscar pedido entrante"
+                placeholder="Buscar por folio, enviado por, producto o código..."
+                value={recibirSearch}
+                onChange={(e) => setRecibirSearch(e.target.value)}
+                onClear={() => setRecibirSearch('')}
+              />
+              {recibirSenderOptions.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                  <span className="text-[11px] font-semibold text-slate-400 shrink-0 pr-0.5">
+                    Enviado por:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRecibirSenderFilter('')}
+                    className={`px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer border ${
+                      recibirSenderFilter === ''
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'
+                    }`}
+                  >
+                    Todos ({solicitudes.length})
+                  </button>
+                  {recibirSenderOptions.map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => setRecibirSenderFilter(prev => prev === opt.label ? '' : opt.label)}
+                      className={`px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap transition-all cursor-pointer border ${
+                        recibirSenderFilter === opt.label
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-300'
+                      }`}
+                    >
+                      {opt.label} ({opt.count})
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {isLoadingOrders ? (
             <div className="grid grid-cols-1 gap-3">
@@ -1032,9 +1128,24 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
               <p className="text-sm font-semibold text-slate-700">Sin pedidos entrantes</p>
               <p className="text-xs text-slate-400">Los envíos completados por Matriz aparecerán aquí.</p>
             </div>
+          ) : filteredRecibirSolicitudes.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 rounded-3xl p-8 border border-slate-200/80 dark:border-slate-800 text-center space-y-2">
+              <Search className="w-7 h-7 text-slate-300 mx-auto" />
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">Sin coincidencias en pedidos entrantes</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setRecibirSearch('');
+                  setRecibirSenderFilter('');
+                }}
+                className="text-xs font-bold text-indigo-600 hover:underline cursor-pointer"
+              >
+                Limpiar filtros
+              </button>
+            </div>
           ) : (
             <div className="grid grid-cols-1 gap-3">
-              {solicitudes.map(sol => {
+              {filteredRecibirSolicitudes.map(sol => {
                 const isFaltante = sol.estado === 'faltantes_despachados';
                 const checkedCount = isFaltante
                   ? Object.values(sol.recepcionProgreso?.checkedNewFaltantes || {}).filter(Boolean).length
@@ -1095,20 +1206,17 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
                           {formatOrderRequestedBy(sol, usersList)}
                         </p>
                         {(() => {
-                          const rawObs = sol.observaciones || sol.motivo || sol.notas;
-                          const obs = typeof rawObs === 'string' ? rawObs.trim() : rawObs;
-                          const isDirect = sol.sinSolicitud || sol.esDespachoDirecto;
-                          const isGeneric = isDirect && (!obs || obs === 'Pedido despachado sin haber sido solicitado' || obs === 'Pedido despachado sin haber sido solicitado.');
-                          if (!obs || isGeneric) return null;
+                          const { dispatchObs } = getTransferObservations(sol);
+                          if (!dispatchObs) return null;
                           return (
                             <div className="flex items-start gap-1.5 text-xs mt-1">
-                              <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
+                              <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mt-[3px]" />
                               <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
-                                <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                                  Observaciones:
+                                <span className="font-bold text-blue-700 dark:text-blue-300 whitespace-nowrap">
+                                  Observaciones del Despacho:
                                 </span>
                                 <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
-                                  {obs}
+                                  {dispatchObs}
                                 </span>
                               </div>
                             </div>
@@ -1279,24 +1387,36 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
                             Enviado desde: <strong className="text-slate-700 dark:text-slate-200 font-semibold">{origenText}{sol.areaDestino ? ` (${sol.areaDestino})` : ''}</strong>
                           </p>
                           {(() => {
-                            const obsRec = typeof sol.observacionesRecepcion === 'string' ? sol.observacionesRecepcion.trim() : sol.observacionesRecepcion;
-                            const rawOrderObs = sol.observaciones || sol.motivo || sol.notas;
-                            const obsOrder = typeof rawOrderObs === 'string' ? rawOrderObs.trim() : rawOrderObs;
-                            const obs = obsRec || obsOrder;
-                            const isDirect = Boolean(sol.sinSolicitud || sol.esDespachoDirecto);
-                            const isGeneric = isDirect && !obsRec && (!obs || obs === 'Pedido despachado sin haber sido solicitado' || obs === 'Pedido despachado sin haber sido solicitado.');
-                            if (!obs || isGeneric) return null;
+                            const { dispatchObs, receptionObs } = getTransferObservations(sol);
+                            if (!dispatchObs && !receptionObs) return null;
                             return (
-                              <div className="flex items-start gap-1.5 text-xs mt-1">
-                                <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
-                                <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
-                                  <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                                    Observaciones:
-                                  </span>
-                                  <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
-                                    {obs}
-                                  </span>
-                                </div>
+                              <div className="space-y-1 mt-1">
+                                {dispatchObs && (
+                                  <div className="flex items-start gap-1.5 text-xs">
+                                    <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mt-[3px]" />
+                                    <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
+                                      <span className="font-bold text-blue-700 dark:text-blue-300 whitespace-nowrap">
+                                        Observaciones del Despacho:
+                                      </span>
+                                      <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
+                                        {dispatchObs}
+                                      </span>
+                                    </div>
+                                  </div>
+                                )}
+                                {receptionObs && (
+                                  <div className="flex items-start gap-1.5 text-xs">
+                                    <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
+                                    <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
+                                      <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                                        Observaciones de Recepción:
+                                      </span>
+                                      <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
+                                        {receptionObs}
+                                      </span>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             );
                           })()}
@@ -1746,20 +1866,17 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
               Toca el producto para marcarlo conforme, o ajusta las cantidades recibidas con los botones [ - ] y [ + ].
             </p>
             {(() => {
-              const rawObs = selectedOrder.observaciones || selectedOrder.motivo || selectedOrder.notas;
-              const obs = typeof rawObs === 'string' ? rawObs.trim() : rawObs;
-              const isDirect = Boolean(selectedOrder.sinSolicitud || selectedOrder.esDespachoDirecto);
-              const isGenericDirectObs = isDirect && (!obs || obs === 'Pedido despachado sin haber sido solicitado' || obs === 'Pedido despachado sin haber sido solicitado.');
-              if (!obs || isGenericDirectObs) return null;
+              const { dispatchObs } = getTransferObservations(selectedOrder);
+              if (!dispatchObs) return null;
               return (
                 <div className="flex items-start gap-1.5 pt-2.5 mt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-                  <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
+                  <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mt-[3px]" />
                   <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
-                    <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                    <span className="font-bold text-blue-700 dark:text-blue-300 whitespace-nowrap">
                       Observación del Despacho:
                     </span>
                     <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
-                      {obs}
+                      {dispatchObs}
                     </span>
                   </div>
                 </div>
@@ -1767,217 +1884,280 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
             })()}
           </div>
 
-          <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden divide-y divide-slate-100">
-            {selectedOrder.items?.map((item, index) => {
-              const expected = getExpectedQty(item);
-              const isChecked = Boolean(checkedItems[index]);
-              const current = getReceivedQty(index, item);
-              const diff = current - expected;
-              const hasDiscrepancy = isChecked && diff !== 0;
-              const isAbsent = isChecked && current === 0;
-              const isMissing = isChecked && diff < 0 && current > 0;
-              const isExtra = isChecked && diff > 0;
+          <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div className="p-3.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900">
+              <MarqueeSearchInput
+                label="Buscar producto recibido"
+                placeholder="Buscar por descripción o código..."
+                value={receptionProductSearch}
+                onChange={(e) => setReceptionProductSearch(e.target.value)}
+                onClear={() => setReceptionProductSearch('')}
+              />
+            </div>
+            {(() => {
+              const qProd = receptionProductSearch.toLowerCase().trim();
+              const indexedItems = (selectedOrder.items || [])
+                .map((item, index) => ({ item, index }))
+                .filter(({ item }) => {
+                  if (!qProd) return true;
+                  const desc = String(item.descripcion || '').toLowerCase();
+                  const code = String(item.codigo || '').toLowerCase();
+                  const altCode = String(item.codigoRelacionado || '').toLowerCase();
+                  return desc.includes(qProd) || code.includes(qProd) || altCode.includes(qProd);
+                });
 
-              const cantSolicitada = item.cantidadSolicitada !== undefined && item.cantidadSolicitada !== null
-                ? Number(item.cantidadSolicitada)
-                : null;
-              const cantDespachada = item.cantidadDespachada !== undefined && item.cantidadDespachada !== null
-                ? Number(item.cantidadDespachada)
-                : expected;
-              const hasDiffSolicitadoDespachado = Boolean(
-                cantSolicitada !== null &&
-                !item.esExtra &&
-                cantSolicitada !== cantDespachada
-              );
-
-              const ajusteDespachoItem = !item.esExtra
-                ? selectedOrder.ajustesDespacho?.find(a =>
-                    (a.codigo && item.codigo && String(a.codigo) === String(item.codigo)) ||
-                    (a.descripcion && item.descripcion && a.descripcion.toLowerCase() === item.descripcion.toLowerCase())
-                  )
-                : null;
-
-              const rawItemMotivo =
-                item.motivoAjusteDespacho ||
-                item.motivo ||
-                item.motivoAjuste ||
-                item.motivoParcial ||
-                ajusteDespachoItem?.motivo ||
-                ajusteDespachoItem?.motivoAjusteDespacho;
-              const itemMotivo = typeof rawItemMotivo === 'string' ? rawItemMotivo.trim() : rawItemMotivo;
+              if (indexedItems.length === 0) {
+                return (
+                  <div className="p-8 text-center space-y-2">
+                    <Search className="w-7 h-7 text-slate-300 mx-auto" />
+                    <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      No se encontraron productos para "{receptionProductSearch}"
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setReceptionProductSearch('')}
+                      className="text-xs font-bold text-indigo-600 hover:underline cursor-pointer"
+                    >
+                      Mostrar todos
+                    </button>
+                  </div>
+                );
+              }
 
               return (
-                <div
-                  key={index}
-                  onClick={() => handleRowClick(index)}
-                  className={`p-4 flex flex-col gap-3 transition-all duration-200 border-l-4 ${
-                    hasDiscrepancy
-                      ? isAbsent
-                        ? 'bg-red-50/50 border-l-red-500 cursor-default'
-                        : isMissing
-                        ? 'bg-amber-50/50 border-l-amber-500 cursor-default'
-                        : 'bg-blue-50/50 border-l-blue-500 cursor-default'
-                      : isChecked
-                      ? 'bg-indigo-50/30 border-l-indigo-500 cursor-pointer active:scale-[0.995]'
-                      : 'bg-white hover:bg-slate-50 border-l-transparent cursor-pointer active:scale-[0.995]'
-                  }`}
-                >
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
-                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                <div className="divide-y divide-slate-100">
+                  {indexedItems.map(({ item, index }) => {
+                    const expected = getExpectedQty(item);
+                    const isChecked = Boolean(checkedItems[index]);
+                    const current = getReceivedQty(index, item);
+                    const diff = current - expected;
+                    const hasDiscrepancy = isChecked && diff !== 0;
+                    const isAbsent = isChecked && current === 0;
+                    const isMissing = isChecked && diff < 0 && current > 0;
+                    const isExtra = isChecked && diff > 0;
+
+                    const cantSolicitada = item.cantidadSolicitada !== undefined && item.cantidadSolicitada !== null
+                      ? Number(item.cantidadSolicitada)
+                      : null;
+                    const cantDespachada = item.cantidadDespachada !== undefined && item.cantidadDespachada !== null
+                      ? Number(item.cantidadDespachada)
+                      : expected;
+                    const hasDiffSolicitadoDespachado = Boolean(
+                      cantSolicitada !== null &&
+                      !item.esExtra &&
+                      cantSolicitada !== cantDespachada
+                    );
+
+                    const ajusteDespachoItem = !item.esExtra
+                      ? selectedOrder.ajustesDespacho?.find(a =>
+                          (a.codigo && item.codigo && String(a.codigo) === String(item.codigo)) ||
+                          (a.descripcion && item.descripcion && a.descripcion.toLowerCase() === item.descripcion.toLowerCase())
+                        )
+                      : null;
+
+                    const rawItemMotivo =
+                      item.motivoAjusteDespacho ||
+                      item.motivo ||
+                      item.motivoAjuste ||
+                      item.motivoParcial ||
+                      ajusteDespachoItem?.motivo ||
+                      ajusteDespachoItem?.motivoAjusteDespacho;
+                    const itemMotivo = typeof rawItemMotivo === 'string' ? rawItemMotivo.trim() : rawItemMotivo;
+
+                    return (
                       <div
-                        className={`w-6 h-6 rounded-full flex items-center justify-center transition-all shrink-0 ${
-                          isAbsent
-                            ? 'bg-red-600 text-white shadow-2xs'
-                            : isMissing
-                            ? 'bg-amber-600 text-white shadow-2xs'
-                            : isExtra
-                            ? 'bg-blue-600 text-white shadow-2xs'
+                        key={index}
+                        onClick={() => handleRowClick(index)}
+                        className={`p-4 flex flex-col gap-3 transition-all duration-200 border-l-4 ${
+                          hasDiscrepancy
+                            ? isAbsent
+                              ? 'bg-red-50/50 border-l-red-500 cursor-default'
+                              : isMissing
+                              ? 'bg-amber-50/50 border-l-amber-500 cursor-default'
+                              : 'bg-blue-50/50 border-l-blue-500 cursor-default'
                             : isChecked
-                            ? 'bg-indigo-600 text-white scale-105 shadow-2xs'
-                            : 'border-2 border-slate-300'
+                            ? 'bg-indigo-50/30 border-l-indigo-500 cursor-pointer active:scale-[0.995]'
+                            : 'bg-white hover:bg-slate-50 border-l-transparent cursor-pointer active:scale-[0.995]'
                         }`}
                       >
-                        {isAbsent ? (
-                          <X className="w-3.5 h-3.5 stroke-[3]" />
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+                          <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                            <div
+                              className={`w-6 h-6 rounded-full flex items-center justify-center transition-all shrink-0 ${
+                                isAbsent
+                                  ? 'bg-red-600 text-white shadow-2xs'
+                                  : isMissing
+                                  ? 'bg-amber-600 text-white shadow-2xs'
+                                  : isExtra
+                                  ? 'bg-blue-600 text-white shadow-2xs'
+                                  : isChecked
+                                  ? 'bg-indigo-600 text-white scale-105 shadow-2xs'
+                                  : 'border-2 border-slate-300'
+                              }`}
+                            >
+                              {isAbsent ? (
+                                <X className="w-3.5 h-3.5 stroke-[3]" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5 stroke-[3]" />
+                              )}
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h4
+                                  className={`text-sm font-bold transition-colors ${
+                                    isChecked && !hasDiscrepancy
+                                      ? 'line-through text-slate-400 font-semibold'
+                                      : 'text-slate-900'
+                                  }`}
+                                >
+                                  {item.descripcion}
+                                </h4>
+
+                                {item.esExtra && (
+                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-purple-100 text-purple-700 border border-purple-200 uppercase tracking-wider">
+                                    Extra ({cantDespachada} pz)
+                                  </span>
+                                )}
+
+                                {hasDiffSolicitadoDespachado && (
+                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border uppercase tracking-wider ${
+                                    cantDespachada < cantSolicitada
+                                      ? 'bg-amber-100 dark:bg-transparent text-amber-800 dark:text-amber-400 border-amber-200 dark:border-amber-500/30'
+                                      : 'bg-blue-100 dark:bg-transparent text-blue-800 dark:text-blue-400 border-blue-200 dark:border-blue-500/30'
+                                  }`}>
+                                    {cantDespachada > cantSolicitada
+                                      ? `+${cantDespachada - cantSolicitada} de más (${cantDespachada}/${cantSolicitada} pz)`
+                                      : `${cantDespachada} despachadas (${cantSolicitada} solicitadas)`}
+                                  </span>
+                                )}
+
+                                {isAbsent && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-red-100 text-red-800 border border-red-200 uppercase tracking-wider">
+                                    Ausencia Total (0 pz)
+                                  </span>
+                                )}
+                                {isMissing && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200 uppercase tracking-wider">
+                                    Faltan {Math.abs(diff)} pz
+                                  </span>
+                                )}
+                                {isExtra && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-blue-100 text-blue-800 border border-blue-200 uppercase tracking-wider">
+                                    +{diff} pz Extra
+                                  </span>
+                                )}
+                                {isChecked && !hasDiscrepancy && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                    Conforme
+                                  </span>
+                                )}
+                                {!isChecked && !hasDiscrepancy && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                                    No recibido
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5 flex-wrap">
+                                <span>Código: {item.codigo}</span>
+                                {(item.esRelacionado || item.codigoRelacionado) && (
+                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-indigo-100 text-indigo-700">
+                                    Relacionado
+                                  </span>
+                                )}
+                                <span>•</span>
+                                <span>
+                                  Despachadas: <strong className="text-slate-700">{cantDespachada} pzas</strong>{' '}
+                                  {hasDiffSolicitadoDespachado && (
+                                    <span className="text-slate-500 font-semibold">
+                                      ({cantSolicitada} pz solicitadas)
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+
+                              {itemMotivo && (
+                                <div className={`mt-1.5 w-fit max-w-full flex items-start gap-1.5 text-xs px-2.5 py-1 rounded-xl border ${
+                                  hasDiffSolicitadoDespachado && cantDespachada > cantSolicitada
+                                    ? 'text-blue-950 dark:text-blue-300 bg-blue-50/90 dark:bg-transparent border-blue-200/80 dark:border-blue-500/30'
+                                    : 'text-amber-950 dark:text-amber-300 bg-amber-50/90 dark:bg-transparent border-amber-200/80 dark:border-amber-500/30'
+                                }`}>
+                                  <FileText className={`w-3.5 h-3.5 shrink-0 mt-[2px] ${
+                                    hasDiffSolicitadoDespachado && cantDespachada > cantSolicitada
+                                      ? 'text-blue-600 dark:text-blue-400'
+                                      : 'text-amber-600 dark:text-amber-400'
+                                  }`} />
+                                  <span className={`italic font-medium break-words min-w-0 max-w-full whitespace-pre-line ${
+                                    hasDiffSolicitadoDespachado && cantDespachada > cantSolicitada
+                                      ? 'text-blue-900 dark:text-blue-200'
+                                      : 'text-amber-900 dark:text-amber-200'
+                                  }`}>
+                                    &ldquo;{itemMotivo}&rdquo;
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="shrink-0 flex items-center justify-end" onClick={(e) => e.stopPropagation()}>
+                            <QuantityStepper
+                              value={current}
+                              min={0}
+                              onChange={(newQty) => handleQuantityChange(index, newQty)}
+                              onDelete={() => handleQuantityChange(index, 0)}
+                            />
+                          </div>
+                        </div>
+
+                        {(hasDiscrepancy || activeObservationIndex === index) ? (
+                          <div className="pt-2.5 border-t border-slate-100 sm:pl-9" onClick={(e) => e.stopPropagation()}>
+                            <FloatingInput
+                              label={hasDiscrepancy ? 'Motivo del faltante o discrepancia' : 'Observación / nota del producto'}
+                              required={hasDiscrepancy}
+                              value={itemObservations[index] || ''}
+                              onChange={(e) => handleObservationChange(index, e.target.value)}
+                              placeholder={
+                                hasDiscrepancy
+                                  ? "Ej: Faltaron piezas físicas en caja, empaque quebrado, caducado..."
+                                  : "Observación opcional sobre este producto..."
+                              }
+                              icon={FileText}
+                              endAdornment={!hasDiscrepancy ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const newObs = { ...itemObservations };
+                                    delete newObs[index];
+                                    setItemObservations(newObs);
+                                    setActiveObservationIndex(null);
+                                  }}
+                                  className="w-6 h-6 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center transition-colors cursor-pointer"
+                                  title="Cancelar observación"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              ) : null}
+                            />
+                          </div>
                         ) : (
-                          <Check className="w-3.5 h-3.5 stroke-[3]" />
-                        )}
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <h4
-                            className={`text-sm font-bold transition-colors ${
-                              isChecked && !hasDiscrepancy
-                                ? 'line-through text-slate-400 font-semibold'
-                                : 'text-slate-900'
-                            }`}
-                          >
-                            {item.descripcion}
-                          </h4>
-
-                          {item.esExtra && (
-                            <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-purple-100 text-purple-700 border border-purple-200 uppercase tracking-wider">
-                              Extra ({cantDespachada} pz)
-                            </span>
-                          )}
-
-                          {hasDiffSolicitadoDespachado && (
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border uppercase tracking-wider ${
-                              cantDespachada < cantSolicitada
-                                ? 'bg-amber-100 text-amber-800 border-amber-200'
-                                : 'bg-blue-100 text-blue-800 border-blue-200'
-                            }`}>
-                              {cantDespachada} despachadas ({cantSolicitada} solicitadas)
-                            </span>
-                          )}
-
-                          {isAbsent && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-red-100 text-red-800 border border-red-200 uppercase tracking-wider">
-                              Ausencia Total (0 pz)
-                            </span>
-                          )}
-                          {isMissing && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200 uppercase tracking-wider">
-                              Faltan {Math.abs(diff)} pz
-                            </span>
-                          )}
-                          {isExtra && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-blue-100 text-blue-800 border border-blue-200 uppercase tracking-wider">
-                              +{diff} pz Extra
-                            </span>
-                          )}
-                          {isChecked && !hasDiscrepancy && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
-                              Conforme
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5 flex-wrap">
-                          <span>Código: {item.codigo}</span>
-                          {(item.esRelacionado || item.codigoRelacionado) && (
-                            <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-indigo-100 text-indigo-700">
-                              Relacionado
-                            </span>
-                          )}
-                          <span>•</span>
-                          <span>
-                            Despachadas: <strong className="text-slate-700">{cantDespachada} pzas</strong>{' '}
-                            {hasDiffSolicitadoDespachado && (
-                              <span className="text-slate-500 font-semibold">
-                                ({cantSolicitada} pz solicitadas)
-                              </span>
-                            )}
-                          </span>
-                        </div>
-
-                        {itemMotivo && (
-                          <div className="mt-1.5 w-fit max-w-full flex items-start gap-1.5 text-xs text-amber-950 dark:text-amber-300 bg-amber-50/90 px-2.5 py-1 rounded-xl border border-amber-200/80 dark:border-amber-500/30">
-                            <FileText className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-[2px]" />
-                            <span className="italic font-medium text-amber-900 dark:text-amber-200 break-words min-w-0 max-w-full whitespace-pre-line">
-                              &ldquo;{itemMotivo}&rdquo;
-                            </span>
+                          <div className="sm:pl-9 -mt-1" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => setActiveObservationIndex(index)}
+                              className="text-[11px] text-slate-400 hover:text-indigo-600 font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+                            >
+                              <FileText className="w-3 h-3" />
+                              <span>Agregar observación del producto</span>
+                            </button>
                           </div>
                         )}
                       </div>
-                    </div>
-
-                    <div className="shrink-0 flex items-center justify-end" onClick={(e) => e.stopPropagation()}>
-                      <QuantityStepper
-                        value={current}
-                        min={0}
-                        onChange={(newQty) => handleQuantityChange(index, newQty)}
-                        onDelete={() => handleQuantityChange(index, 0)}
-                      />
-                    </div>
-                  </div>
-
-                  {(hasDiscrepancy || activeObservationIndex === index) ? (
-                    <div className="pt-2.5 border-t border-slate-100 sm:pl-9" onClick={(e) => e.stopPropagation()}>
-                      <FloatingInput
-                        label={hasDiscrepancy ? 'Motivo del faltante o discrepancia' : 'Observación / nota del producto'}
-                        required={hasDiscrepancy}
-                        value={itemObservations[index] || ''}
-                        onChange={(e) => handleObservationChange(index, e.target.value)}
-                        placeholder={
-                          hasDiscrepancy
-                            ? "Ej: Faltaron piezas físicas en caja, empaque quebrado, caducado..."
-                            : "Observación opcional sobre este producto..."
-                        }
-                        icon={FileText}
-                        endAdornment={!hasDiscrepancy ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const newObs = { ...itemObservations };
-                              delete newObs[index];
-                              setItemObservations(newObs);
-                              setActiveObservationIndex(null);
-                            }}
-                            className="w-6 h-6 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center transition-colors cursor-pointer"
-                            title="Cancelar observación"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        ) : null}
-                      />
-                    </div>
-                  ) : (
-                    <div className="sm:pl-9 -mt-1" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        onClick={() => setActiveObservationIndex(index)}
-                        className="text-[11px] text-slate-400 hover:text-indigo-600 font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
-                      >
-                        <FileText className="w-3 h-3" />
-                        <span>Agregar observación del producto</span>
-                      </button>
-                    </div>
-                  )}
+                    );
+                  })}
                 </div>
               );
-            })}
+            })()}
           </div>
 
           <div className="pt-2">
@@ -2017,6 +2197,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
       <TransferDetailModal
         isOpen={Boolean(detailSolicitud)}
         solicitud={detailSolicitud}
+        currentUser={currentUser}
         onClose={() => setDetailSolicitud(null)}
       />
     </div>

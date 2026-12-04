@@ -10,7 +10,7 @@ import {
 import { organizationService, normalizeStr } from '../usuarios/organizationService';
 import { userService } from '../usuarios/userService';
 import { catalogService } from '../catalogo/catalogService';
-import { transferService, formatTransferFolio, canUserViewInSolicitar, playOrderSuccessSound, formatOrderRequestedBy, isDirectDispatch } from '../transferencias';
+import { transferService, formatTransferFolio, canUserViewInSolicitar, playOrderSuccessSound, formatOrderRequestedBy, isDirectDispatch, getTransferObservations } from '../transferencias';
 import { TransferDetailModal } from '../transferencias/TransferDetailModal';
 import { BulkOrderWarningModal } from './BulkOrderWarningModal';
 import { BarcodeScannerModal } from '../../shared/BarcodeScannerModal';
@@ -39,29 +39,46 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
     };
   }, []);
 
-  const [currentDraft, setCurrentDraft] = useState({
+  const createEmptyDraft = useCallback(() => ({
     id: 'sol-' + Date.now(),
+    folio: '',
     sucursalOrigen: currentUser?.sede || 'Sucursal',
+    sucursalOrigenId: currentUser?.sedeId || '',
     areaOrigen: currentUser?.area || '',
+    areaOrigenId: currentUser?.areaId || '',
     sucursalDestino: '',
+    sucursalDestinoId: '',
     areaDestino: '',
+    areaDestinoId: '',
     usuarioSolicitante: currentUser?.username,
     solicitanteNombre: currentUser?.nombre || currentUser?.username,
     usuarioDestino: '',
     observaciones: '',
     motivo: '',
+    notas: '',
     estado: 'borrador',
     fecha: new Date().toISOString(),
     items: []
-  });
+  }), [currentUser]);
+
+  const [currentDraft, setCurrentDraft] = useState(() => createEmptyDraft());
+  const currentDraftRef = useRef(currentDraft);
+  useEffect(() => {
+    currentDraftRef.current = currentDraft;
+  }, [currentDraft]);
+  const obsSaveDebounceRef = useRef(null);
+  useEffect(() => {
+    return () => {
+      if (obsSaveDebounceRef.current) clearTimeout(obsSaveDebounceRef.current);
+    };
+  }, []);
 
   const [savingStatus, setSavingStatus] = useState('saved');
   const [isSending, setIsSending] = useState(false);
   const isSendingRef = useRef(false);
   const { pendingSyncIds } = usePendingSync();
-  const [activeTab, setActiveTab] = useState(() => {
-    return localStorage.getItem('erp_solicitar_active_tab') || 'captura';
-  });
+  const [activeTab, setActiveTab] = useState('captura');
+  const [captureProductSearch, setCaptureProductSearch] = useState('');
 
   const [historialList, setHistorialList] = useState([]);
   const [historySearch, setHistorySearch] = useState('');
@@ -72,6 +89,14 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
 
   const handleSwitchTab = (newTab) => {
     if (newTab === activeTab) return;
+    if (newTab === 'historial' && obsSaveDebounceRef.current) {
+      clearTimeout(obsSaveDebounceRef.current);
+      obsSaveDebounceRef.current = null;
+      const latest = currentDraftRef.current;
+      if (latest?.items && latest.items.length > 0) {
+        transferService.saveDraft({ ...latest, folio: latest.folio || '' });
+      }
+    }
     const direction = newTab === 'historial' ? 'forward' : 'back';
     if (newTab === 'historial') {
       setIsHistorialInitialLoading(true);
@@ -105,11 +130,13 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
       const folio = (sol.folio || formatTransferFolio(sol) || '').toLowerCase();
       const destSede = (sol.sucursalDestino || '').toLowerCase();
       const destArea = (sol.areaDestino || '').toLowerCase();
+      const { requestObs, dispatchObs } = getTransferObservations(sol);
+      const obsMatch = requestObs.toLowerCase().includes(q) || dispatchObs.toLowerCase().includes(q);
       const itemsMatch = sol.items?.some(it => 
         (it.descripcion || '').toLowerCase().includes(q) ||
         (it.codigo || '').toLowerCase().includes(q)
       );
-      return folio.includes(q) || destSede.includes(q) || destArea.includes(q) || itemsMatch;
+      return folio.includes(q) || destSede.includes(q) || destArea.includes(q) || obsMatch || itemsMatch;
     });
   }, [sortedHistory, historySearch]);
 
@@ -222,14 +249,40 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
 
     setSavingStatus('saving');
     try {
-      if (draft.items && draft.items.length > 0) {
-        catalogService.saveBatchToCleanCatalog(draft.items);
-      }
       await transferService.saveDraft({ ...draft, folio: draft.folio || '' });
       setSavingStatus('saved');
     } catch (e) {
       setSavingStatus('saved');
     }
+  };
+
+  const handleStartNewOrder = async () => {
+    if (obsSaveDebounceRef.current) {
+      clearTimeout(obsSaveDebounceRef.current);
+      obsSaveDebounceRef.current = null;
+    }
+
+    const latest = currentDraftRef.current || currentDraft;
+    const hasItems = Array.isArray(latest?.items) && latest.items.length > 0;
+
+    if (hasItems) {
+      setSavingStatus('saving');
+      try {
+        await transferService.saveDraft({ ...latest, folio: latest.folio || '' });
+      } catch (_) {}
+      setSavingStatus('saved');
+    }
+
+    setCurrentDraft(createEmptyDraft());
+    setSelectedDestSede('');
+    setSelectedDestSedeId('');
+    setSelectedDestArea('');
+    setSelectedDestAreaId('');
+    setCaptureProductSearch('');
+    if (activeTab !== 'captura') {
+      handleSwitchTab('captura');
+    }
+    window.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
   };
 
   const handleDestSedeChange = (destSedeVal) => {
@@ -561,32 +614,12 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
       await transferService.sendSolicitud(finalized);
       playOrderSuccessSound();
 
-      const newDraftId = 'sol-' + Date.now();
-      setCurrentDraft({
-        id: newDraftId,
-        folio: '',
-        sucursalOrigen: currentUser?.sede || 'Sucursal',
-        sucursalOrigenId: currentUser?.sedeId || '',
-        areaOrigen: currentUser?.area || '',
-        areaOrigenId: currentUser?.areaId || '',
-        sucursalDestino: '',
-        sucursalDestinoId: '',
-        areaDestino: '',
-        areaDestinoId: '',
-        usuarioSolicitante: currentUser?.username,
-        solicitanteNombre: currentUser?.nombre || currentUser?.username,
-        usuarioDestino: '',
-        observaciones: '',
-        motivo: '',
-        notas: '',
-        estado: 'borrador',
-        fecha: new Date().toISOString(),
-        items: []
-      });
+      setCurrentDraft(createEmptyDraft());
       setSelectedDestSede('');
       setSelectedDestSedeId('');
       setSelectedDestArea('');
       setSelectedDestAreaId('');
+      setCaptureProductSearch('');
       setSavingStatus('saved');
 
       handleSwitchTab('historial');
@@ -641,20 +674,12 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
         setHistorialList(prev => prev.filter(s => s.id !== sol.id));
 
         if (currentDraft?.id === sol.id) {
-          setCurrentDraft({
-            id: 'sol-' + Date.now(),
-            sucursalOrigen: currentUser?.sede || 'Sucursal',
-            areaOrigen: currentUser?.area || '',
-            sucursalDestino: '',
-            areaDestino: '',
-            usuarioSolicitante: currentUser?.username,
-            usuarioDestino: '',
-            estado: 'borrador',
-            fecha: new Date().toISOString(),
-            items: []
-          });
+          setCurrentDraft(createEmptyDraft());
           setSelectedDestSede('');
+          setSelectedDestSedeId('');
           setSelectedDestArea('');
+          setSelectedDestAreaId('');
+          setCaptureProductSearch('');
         }
 
         try {
@@ -724,18 +749,30 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
 
       {activeTab === 'captura' ? (
         <div key="tab-captura" className="space-y-5 animate-fade-in">
+          <div className="flex items-center justify-between gap-2 px-1">
+            {currentUser?.sede ? (
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium truncate">
+                Origen: <strong className="text-slate-800 dark:text-slate-200">{currentUser.sede}</strong>
+                {currentUser.area ? ` (${currentUser.area})` : ''}
+              </span>
+            ) : <span />}
+            <button
+              type="button"
+              onClick={handleStartNewOrder}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/30 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30 text-xs font-bold shadow-2xs transition-all active:scale-95 cursor-pointer shrink-0"
+              title={currentDraft.items?.length > 0 ? 'Guardar pedido actual como borrador e iniciar uno nuevo' : 'Limpiar formulario e iniciar un nuevo pedido'}
+            >
+              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+              <span>Iniciar Nuevo Pedido</span>
+            </button>
+          </div>
+
           <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-4">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
                 <Building2 className="w-3.5 h-3.5 text-blue-600" />
                 Destino de la Transferencia
               </span>
-              {currentUser?.sede && (
-                <span className="text-[11px] text-slate-500 font-medium">
-                  Origen: <strong className="text-slate-800">{currentUser.sede}</strong>
-                  {currentUser.area ? ` (${currentUser.area})` : ''}
-                </span>
-              )}
             </div>
 
             {isCurrentUserAreaExcluded && (
@@ -818,67 +855,146 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
                 <p className="text-sm font-medium text-slate-700">Tu lista está vacía</p>
               </div>
             ) : (
-              <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {currentDraft.items.map((item, idx) => (
-                  <div key={item.codigo + '-' + idx} className="p-4 flex items-center justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <MarqueeText
-                        text={item.descripcion}
-                        className="text-sm font-semibold text-slate-900 dark:text-slate-100 block"
-                      />
-                      <div className="flex items-center gap-2 mt-0.5">
-                        <p className="text-xs font-mono text-slate-400 dark:text-slate-500">Código: {item.codigo}</p>
-                        {item.esRelacionado && (
-                          <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-100 dark:bg-indigo-900/60 px-2 py-0.5 rounded-full shrink-0">
-                            Relacionado
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <div className="flex items-center bg-slate-50 dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs">
+              <div>
+                <div className="p-3.5 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  <MarqueeSearchInput
+                    label="Buscar producto en captura"
+                    placeholder="Buscar por descripción o código..."
+                    value={captureProductSearch}
+                    onChange={(e) => setCaptureProductSearch(e.target.value)}
+                    onClear={() => setCaptureProductSearch('')}
+                  />
+                </div>
+                {(() => {
+                  const q = captureProductSearch.toLowerCase().trim();
+                  const indexedItems = (currentDraft.items || [])
+                    .map((item, idx) => ({ item, idx }))
+                    .filter(({ item }) => {
+                      if (!q) return true;
+                      const desc = String(item.descripcion || '').toLowerCase();
+                      const code = String(item.codigo || '').toLowerCase();
+                      const altCode = String(item.codigoRelacionado || '').toLowerCase();
+                      return desc.includes(q) || code.includes(q) || altCode.includes(q);
+                    });
+
+                  if (indexedItems.length === 0) {
+                    return (
+                      <div className="p-8 text-center space-y-2">
+                        <Search className="w-7 h-7 text-slate-300 dark:text-slate-600 mx-auto" />
+                        <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                          No se encontraron productos para "{captureProductSearch}"
+                        </p>
                         <button
                           type="button"
-                          onClick={() => handleUpdateQty(idx, -1)}
-                          className="w-7 h-7 flex items-center justify-center text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
-                          title="Disminuir piezas"
+                          onClick={() => setCaptureProductSearch('')}
+                          className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
                         >
-                          <Minus className="w-3 h-3" />
-                        </button>
-                        <span className="font-mono font-bold text-xs px-2 text-slate-800 dark:text-slate-200 min-w-8 text-center select-none">
-                          {item.cantidadSolicitada}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateQty(idx, 1)}
-                          className="w-7 h-7 flex items-center justify-center text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
-                          title="Aumentar piezas"
-                        >
-                          <Plus className="w-3 h-3" />
+                          Limpiar búsqueda
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveItem(idx)}
-                        className="w-7 h-7 rounded-xl text-slate-400 hover:text-red-500 hover:bg-red-50 flex items-center justify-center transition-colors cursor-pointer"
-                        title="Eliminar producto"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                    );
+                  }
+
+                  return (
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {indexedItems.map(({ item, idx }) => (
+                        <div key={item.codigo + '-' + idx} className="p-4 flex items-center justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <MarqueeText
+                              text={item.descripcion}
+                              className="text-sm font-semibold text-slate-900 dark:text-slate-100 block"
+                            />
+                            <div className="flex items-center gap-2 mt-0.5">
+                              <p className="text-xs font-mono text-slate-400 dark:text-slate-500">Código: {item.codigo}</p>
+                              {item.esRelacionado && (
+                                <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-100 dark:bg-indigo-900/60 px-2 py-0.5 rounded-full shrink-0">
+                                  Relacionado
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex items-center bg-slate-50 dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-2xs">
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateQty(idx, -1)}
+                                className="w-7 h-7 flex items-center justify-center text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
+                                title="Disminuir piezas"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="font-mono font-bold text-xs px-2 text-slate-800 dark:text-slate-200 min-w-8 text-center select-none">
+                                {item.cantidadSolicitada}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateQty(idx, 1)}
+                                className="w-7 h-7 flex items-center justify-center text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
+                                title="Aumentar piezas"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveItem(idx)}
+                              className="w-7 h-7 rounded-xl text-slate-400 hover:text-red-500 hover:bg-red-50 flex items-center justify-center transition-colors cursor-pointer"
+                              title="Eliminar producto"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                     </div>
-                  </div>
-                ))}
+                  );
+                })()}
               </div>
             )}
 
-            <div className="p-4 bg-slate-50/50 dark:bg-slate-800/40 border-t border-slate-100 dark:border-slate-800">
+            <div className="p-4 bg-slate-50/50 dark:bg-slate-800/40 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
               <FloatingInput
                 label="Observaciones / Motivo (opcional)"
+                multiline
+                rows={3}
+                maxLength={1000}
                 value={currentDraft.observaciones || ''}
-                onChange={(e) => setCurrentDraft(prev => ({ ...prev, observaciones: e.target.value, motivo: e.target.value, notas: e.target.value }))}
+                onChange={(e) => {
+                  const val = e.target.value.slice(0, 1000);
+                  const updated = { ...currentDraft, observaciones: val, motivo: val, notas: val };
+                  setCurrentDraft(updated);
+                  if (obsSaveDebounceRef.current) clearTimeout(obsSaveDebounceRef.current);
+                  if (updated.items && updated.items.length > 0) {
+                    obsSaveDebounceRef.current = setTimeout(() => {
+                      obsSaveDebounceRef.current = null;
+                      triggerAutoSave(updated);
+                    }, 450);
+                  }
+                }}
+                onBlur={() => {
+                  if (obsSaveDebounceRef.current) {
+                    clearTimeout(obsSaveDebounceRef.current);
+                    obsSaveDebounceRef.current = null;
+                  }
+                  const latest = currentDraftRef.current || currentDraft;
+                  if (latest?.items && latest.items.length > 0) {
+                    triggerAutoSave(latest);
+                  }
+                }}
                 placeholder="Ej. Surtido urgente para fin de semana, reposición de faltantes..."
                 icon={FileText}
               />
+              <div className="flex justify-end px-1">
+                <span className={`text-[10px] font-mono font-semibold ${
+                  (currentDraft.observaciones || '').length >= 1000
+                    ? 'text-red-500 dark:text-red-400'
+                    : (currentDraft.observaciones || '').length >= 900
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-slate-400 dark:text-slate-500'
+                }`}>
+                  {(currentDraft.observaciones || '').length} / 1000
+                </span>
+              </div>
             </div>
 
             {currentDraft.items && currentDraft.items.length > 0 && (
@@ -952,13 +1068,23 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
                   return (
                     <div
                       key={sol.id}
-                      onClick={() => {
+                      onClick={async () => {
                         if (isDraft && !isDirectDispatch(sol)) {
-                          setCurrentDraft(sol);
+                          const prevLatest = currentDraftRef.current || currentDraft;
+                          if (prevLatest?.id && prevLatest.id !== sol.id && prevLatest.items?.length > 0) {
+                            await transferService.saveDraft({ ...prevLatest, folio: prevLatest.folio || '' });
+                          }
+                          setCurrentDraft({
+                            ...sol,
+                            observaciones: sol.observaciones || sol.motivo || sol.notas || '',
+                            motivo: sol.motivo || sol.observaciones || '',
+                            notas: sol.notas || sol.observaciones || ''
+                          });
                           setSelectedDestSede(sol.sucursalDestino || '');
                           setSelectedDestSedeId(sol.sucursalDestinoId || '');
                           setSelectedDestArea(sol.areaDestino || '');
                           setSelectedDestAreaId(sol.areaDestinoId || '');
+                          setCaptureProductSearch('');
                           handleSwitchTab('captura');
                           window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
                         } else {
@@ -1061,22 +1187,36 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
                       </p>
 
                       {(() => {
-                        const rawObs = sol.observaciones || sol.motivo || sol.notas;
-                        const obs = typeof rawObs === 'string' ? rawObs.trim() : rawObs;
-                        const isDirect = Boolean(sol.sinSolicitud || sol.esDespachoDirecto);
-                        const isGeneric = isDirect && (!obs || obs === 'Pedido despachado sin haber sido solicitado' || obs === 'Pedido despachado sin haber sido solicitado.');
-                        if (!obs || isGeneric) return null;
+                        const { requestObs, dispatchObs } = getTransferObservations(sol);
+                        if (!requestObs && !dispatchObs) return null;
                         return (
-                          <div className="flex items-start gap-1.5 text-xs">
-                            <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
-                            <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
-                              <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                                Observaciones:
-                              </span>
-                              <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
-                                {obs}
-                              </span>
-                            </div>
+                          <div className="space-y-1">
+                            {requestObs && (
+                              <div className="flex items-start gap-1.5 text-xs">
+                                <AlertCircle className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 mt-[3px]" />
+                                <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
+                                  <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                                    Observaciones del Pedido:
+                                  </span>
+                                  <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
+                                    {requestObs}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                            {dispatchObs && (
+                              <div className="flex items-start gap-1.5 text-xs">
+                                <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0 mt-[3px]" />
+                                <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-relaxed">
+                                  <span className="font-bold text-blue-700 dark:text-blue-300 whitespace-nowrap">
+                                    Observaciones del Despacho:
+                                  </span>
+                                  <span className="font-normal text-slate-600 dark:text-slate-300 break-words min-w-0 max-w-full whitespace-pre-line">
+                                    {dispatchObs}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         );
                       })()}
@@ -1142,6 +1282,7 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
       <TransferDetailModal
         isOpen={Boolean(detailSolicitud)}
         solicitud={detailSolicitud}
+        currentUser={currentUser}
         onClose={() => setDetailSolicitud(null)}
       />
 

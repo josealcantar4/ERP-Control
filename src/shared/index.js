@@ -22,10 +22,19 @@ export { DiscrepancySummaryModal } from './DiscrepancySummaryModal';
 export { ConversationBubbles } from './ConversationBubbles';
 export { FloatingInput } from './FloatingInput';
 export { MarqueeSearchInput } from './MarqueeSearchInput';
+export { SwipeableRow } from './SwipeableRow';
+export {
+  sharePlainText,
+  buildPocaExistenciaShareText,
+  buildDiscrepancyShareText,
+  sharePocaExistenciaExcel,
+  sharePocaExistenciaPdf
+} from './shareUtils';
 export { AppSidebar } from './AppSidebar';
 export { AboutModal } from './AboutModal';
 export { themeService } from './themeService';
 export { soundSettingsService } from './soundSettingsService';
 export { userPreferencesService } from './userPreferencesService';
+export { pushNotificationService } from './pushNotificationService';
 export { playCheckSound, playNotificationSound, playOrderSuccessSound, playSuccessSound } from '../modules/transferencias';
 export { DEFAULT_FRIENDLY_ERROR_MESSAGE, isTechnicalError, parseErrorDisplay } from './errorUtils';

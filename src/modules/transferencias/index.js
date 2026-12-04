@@ -20,6 +20,8 @@ export {
   getTransferParticipants,
   formatOrderRequestedBy,
   isAreaExcludedFromTransfers,
-  isDirectDispatch
+  isDirectDispatch,
+  isNoAreaValue,
+  getTransferObservations
 } from './transferService';
 export { TransferDetailModal } from './TransferDetailModal';

@@ -47,6 +47,14 @@ const STORAGE_KEY_RELATED = 'erp_catalog_related_codes';
 
 let memoryCache = null;
 let relatedMemoryCache = null;
+let cleanKnownMap = null;
+let cleanKnownMapPromise = null;
+let cachedCleanCatalogItems = null;
+const cleanCatalogCallbacks = new Set();
+let globalCleanCatalogUnsub = null;
+const relatedCodesCallbacks = new Set();
+let globalRelatedCodesUnsub = null;
+let globalRelatedAuthUnsub = null;
 
 function getLocalRelatedData(fallback = []) {
   try {
@@ -249,6 +257,34 @@ async function purgeStaleCleanItem() {
   } catch (_e) {}
 }
 
+async function ensureCleanKnownMap() {
+  if (cleanKnownMap instanceof Map) {
+    return cleanKnownMap;
+  }
+  if (!cleanKnownMapPromise) {
+    cleanKnownMapPromise = getAllLocalItems(STORE_CLEAN)
+      .then((items) => {
+        const map = new Map();
+        (items || []).forEach((it) => {
+          if (it && it.codigo) {
+            const desc = String(it.descripcion || '').trim().toUpperCase();
+            map.set(String(it.codigo), desc);
+          }
+        });
+        cleanKnownMap = map;
+        return map;
+      })
+      .catch(() => {
+        cleanKnownMap = new Map();
+        return cleanKnownMap;
+      })
+      .finally(() => {
+        cleanKnownMapPromise = null;
+      });
+  }
+  return cleanKnownMapPromise;
+}
+
 export const catalogService = {
   isValidCatalogFileId,
 
@@ -297,27 +333,38 @@ export const catalogService = {
     ];
   },
 
-  async getCatalogStatus() {
+  async getCatalogStatus(options = {}) {
     let cleanCount = 0;
-    try {
-      const snap = await getDocs(collection(db, 'catalogo_limpio'));
-      const firestoreItems = snap.docs
-        .map(d => ({ codigo: d.id, ...d.data() }))
-        .filter(it => it && it.codigo);
-      cleanCount = firestoreItems.length;
+    if (options?.forceServer) {
+      try {
+        const snap = await getDocs(collection(db, 'catalogo_limpio'));
+        const firestoreItems = snap.docs
+          .map(d => ({ codigo: d.id, ...d.data() }))
+          .filter(it => it && it.codigo);
+        cleanCount = firestoreItems.length;
 
-      const database = await openDB();
-      await new Promise((resolve, reject) => {
-        const tx = database.transaction(STORE_CLEAN, 'readwrite');
-        const store = tx.objectStore(STORE_CLEAN);
-        const clearReq = store.clear();
-        clearReq.onsuccess = () => {
-          firestoreItems.forEach(item => store.put(item));
-        };
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-      });
-    } catch (_e) {
+        const map = new Map();
+        firestoreItems.forEach(it => {
+          map.set(String(it.codigo), String(it.descripcion || '').trim().toUpperCase());
+        });
+        cleanKnownMap = map;
+        cachedCleanCatalogItems = firestoreItems;
+
+        const database = await openDB();
+        await new Promise((resolve, reject) => {
+          const tx = database.transaction(STORE_CLEAN, 'readwrite');
+          const store = tx.objectStore(STORE_CLEAN);
+          const clearReq = store.clear();
+          clearReq.onsuccess = () => {
+            firestoreItems.forEach(item => store.put(item));
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (_e) {
+        cleanCount = await getLocalCount(STORE_CLEAN);
+      }
+    } else {
       cleanCount = await getLocalCount(STORE_CLEAN);
     }
 
@@ -1056,44 +1103,53 @@ export const catalogService = {
   },
 
   subscribeRelatedCodes(onUpdate) {
+    if (typeof onUpdate === 'function') {
+      relatedCodesCallbacks.add(onUpdate);
+    }
+
     this.getRelatedCodes().then(initial => {
-      if (onUpdate && initial.length > 0) onUpdate(initial);
+      if (typeof onUpdate === 'function' && initial.length > 0 && relatedCodesCallbacks.has(onUpdate)) {
+        onUpdate(initial);
+      }
     });
 
-    let firestoreUnsub = null;
-    let authUnsub = null;
-
     const setupFirestoreSub = () => {
-      if (firestoreUnsub || !isFirebaseConfigured || !db) return;
+      if (globalRelatedCodesUnsub || !isFirebaseConfigured || !db) return;
       try {
-        firestoreUnsub = onSnapshot(
+        globalRelatedCodesUnsub = onSnapshot(
           collection(db, 'codigos_relacionados'),
           async (snap) => {
             const items = snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
-            try {
-              const database = await openDB();
-              if (database.objectStoreNames.contains(STORE_RELATED)) {
-                await new Promise((resolve, reject) => {
-                  const tx = database.transaction(STORE_RELATED, 'readwrite');
-                  const store = tx.objectStore(STORE_RELATED);
-                  snap.docChanges().forEach(change => {
-                    const it = { codigo: change.doc.id, ...change.doc.data() };
-                    if (change.type === 'removed') {
-                      store.delete(change.doc.id);
-                    } else {
-                      store.put(it);
-                    }
+            if (snap.docChanges().length > 0) {
+              try {
+                const database = await openDB();
+                if (database.objectStoreNames.contains(STORE_RELATED)) {
+                  await new Promise((resolve, reject) => {
+                    const tx = database.transaction(STORE_RELATED, 'readwrite');
+                    const store = tx.objectStore(STORE_RELATED);
+                    snap.docChanges().forEach(change => {
+                      const it = { codigo: change.doc.id, ...change.doc.data() };
+                      if (change.type === 'removed') {
+                        store.delete(change.doc.id);
+                      } else {
+                        store.put(it);
+                      }
+                    });
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => reject(tx.error);
                   });
-                  tx.oncomplete = () => resolve();
-                  tx.onerror = () => reject(tx.error);
-                });
-              }
-            } catch (_) {}
+                }
+              } catch (_) {}
+            }
 
             saveLocalRelatedData(items);
             relatedMemoryCache = items;
             memoryCache = null;
-            if (onUpdate) onUpdate(items);
+            relatedCodesCallbacks.forEach(cb => {
+              try {
+                cb(items);
+              } catch (_) {}
+            });
           },
           (err) => {
             if (err?.code !== 'permission-denied') {
@@ -1106,14 +1162,13 @@ export const catalogService = {
       }
     };
 
-    if (isFirebaseConfigured && db) {
+    if (isFirebaseConfigured && db && !globalRelatedCodesUnsub) {
       if (auth?.currentUser) {
         setupFirestoreSub();
-      } else if (auth && typeof auth.onAuthStateChanged === 'function') {
-        authUnsub = auth.onAuthStateChanged((user) => {
-          if (user) {
+      } else if (auth && typeof auth.onAuthStateChanged === 'function' && !globalRelatedAuthUnsub) {
+        globalRelatedAuthUnsub = auth.onAuthStateChanged((user) => {
+          if (user && relatedCodesCallbacks.size > 0) {
             setupFirestoreSub();
-            this.syncRelatedCodesFromFirestore().catch(() => {});
           }
         });
       }
@@ -1121,14 +1176,27 @@ export const catalogService = {
 
     const handler = () => {
       this.getRelatedCodes().then(list => {
-        if (onUpdate) onUpdate(list);
+        if (typeof onUpdate === 'function' && relatedCodesCallbacks.has(onUpdate)) {
+          onUpdate(list);
+        }
       });
     };
     window.addEventListener('erp_related_codes_changed', handler);
     return () => {
       window.removeEventListener('erp_related_codes_changed', handler);
-      if (typeof firestoreUnsub === 'function') firestoreUnsub();
-      if (typeof authUnsub === 'function') authUnsub();
+      if (typeof onUpdate === 'function') {
+        relatedCodesCallbacks.delete(onUpdate);
+      }
+      if (relatedCodesCallbacks.size === 0) {
+        if (typeof globalRelatedCodesUnsub === 'function') {
+          globalRelatedCodesUnsub();
+          globalRelatedCodesUnsub = null;
+        }
+        if (typeof globalRelatedAuthUnsub === 'function') {
+          globalRelatedAuthUnsub();
+          globalRelatedAuthUnsub = null;
+        }
+      }
     };
   },
 
@@ -1136,18 +1204,41 @@ export const catalogService = {
     const cleanBarcode = normalizeBarcode(barcode);
     if (!cleanBarcode || !descripcion) return null;
 
+    const upperDesc = String(descripcion).trim().toUpperCase();
+    if (!upperDesc) return null;
+
+    const knownMap = await ensureCleanKnownMap();
+    if (knownMap.get(cleanBarcode) === upperDesc) {
+      return { codigo: cleanBarcode, descripcion: upperDesc };
+    }
+
     const now = new Date().toISOString();
     let existing = null;
     try {
       existing = await getLocalItem(STORE_CLEAN, cleanBarcode);
     } catch (_) {}
 
+    if (existing && String(existing.descripcion || '').trim().toUpperCase() === upperDesc) {
+      knownMap.set(cleanBarcode, upperDesc);
+      return existing;
+    }
+
     const cleanItem = {
       codigo: cleanBarcode,
-      descripcion: String(descripcion).trim().toUpperCase(),
+      descripcion: upperDesc,
       createdAt: existing?.createdAt || now,
       updatedAt: now
     };
+
+    knownMap.set(cleanBarcode, upperDesc);
+    if (cachedCleanCatalogItems) {
+      const idx = cachedCleanCatalogItems.findIndex(m => String(m.codigo) === cleanBarcode);
+      if (idx >= 0) {
+        cachedCleanCatalogItems[idx] = cleanItem;
+      } else {
+        cachedCleanCatalogItems.push(cleanItem);
+      }
+    }
 
     try {
       await saveLocalBatch(STORE_CLEAN, [cleanItem]);
@@ -1173,6 +1264,7 @@ export const catalogService = {
   async saveBatchToCleanCatalog(items) {
     if (!Array.isArray(items) || items.length === 0) return [];
     const now = new Date().toISOString();
+    const knownMap = await ensureCleanKnownMap();
     const cleanList = [];
     const seen = new Set();
 
@@ -1180,17 +1272,36 @@ export const catalogService = {
       if (!it) continue;
       const cleanBarcode = normalizeBarcode(it.codigo);
       const desc = String(it.descripcion || '').trim().toUpperCase();
-      if (cleanBarcode && desc && !seen.has(cleanBarcode)) {
-        seen.add(cleanBarcode);
-        cleanList.push({
-          codigo: cleanBarcode,
-          descripcion: desc,
-          updatedAt: now
-        });
+      if (!cleanBarcode || !desc || seen.has(cleanBarcode)) continue;
+      if (cleanBarcode === '1' && desc.includes('ATOMIZADOR')) continue;
+
+      seen.add(cleanBarcode);
+
+      // Solo escribir si es nuevo o cambió su descripción respecto al catálogo limpio local
+      if (knownMap.get(cleanBarcode) === desc) {
+        continue;
       }
+
+      cleanList.push({
+        codigo: cleanBarcode,
+        descripcion: desc,
+        updatedAt: now
+      });
     }
 
     if (cleanList.length === 0) return [];
+
+    cleanList.forEach(item => {
+      knownMap.set(item.codigo, item.descripcion);
+      if (cachedCleanCatalogItems) {
+        const idx = cachedCleanCatalogItems.findIndex(m => String(m.codigo) === item.codigo);
+        if (idx >= 0) {
+          cachedCleanCatalogItems[idx] = item;
+        } else {
+          cachedCleanCatalogItems.push(item);
+        }
+      }
+    });
 
     try {
       await saveLocalBatch(STORE_CLEAN, cleanList);
@@ -1199,21 +1310,23 @@ export const catalogService = {
     }
     memoryCache = null;
 
-    try {
-      const batchSize = 400;
-      for (let i = 0; i < cleanList.length; i += batchSize) {
-        const chunk = cleanList.slice(i, i + batchSize);
-        const batch = writeBatch(db);
-        chunk.forEach(item => {
-          const docRef = doc(db, 'catalogo_limpio', item.codigo);
-          batch.set(docRef, item, { merge: true });
-        });
-        batch.commit().catch(err => {
-          console.warn('Error guardando lote en Firestore catalogo_limpio (offline):', err);
-        });
+    if (isFirebaseConfigured && db) {
+      try {
+        const batchSize = 400;
+        for (let i = 0; i < cleanList.length; i += batchSize) {
+          const chunk = cleanList.slice(i, i + batchSize);
+          const batch = writeBatch(db);
+          chunk.forEach(item => {
+            const docRef = doc(db, 'catalogo_limpio', item.codigo);
+            batch.set(docRef, item, { merge: true });
+          });
+          batch.commit().catch(err => {
+            console.warn('Error guardando lote en Firestore catalogo_limpio (offline):', err);
+          });
+        }
+      } catch (e) {
+        console.warn('Error preparando lote en Firestore catalogo_limpio:', e);
       }
-    } catch (e) {
-      console.warn('Error preparando lote en Firestore catalogo_limpio:', e);
     }
 
     return cleanList;
@@ -1254,6 +1367,14 @@ export const catalogService = {
       updatedAt: new Date().toISOString()
     };
 
+    const knownMap = await ensureCleanKnownMap();
+    knownMap.set(cleanBarcode, cleanItem.descripcion);
+    if (cachedCleanCatalogItems) {
+      const idx = cachedCleanCatalogItems.findIndex(m => String(m.codigo) === cleanBarcode);
+      if (idx >= 0) cachedCleanCatalogItems[idx] = cleanItem;
+      else cachedCleanCatalogItems.push(cleanItem);
+    }
+
     await saveLocalBatch(STORE_CLEAN, [cleanItem]);
     memoryCache = null;
 
@@ -1274,6 +1395,12 @@ export const catalogService = {
   async deleteFromCleanCatalog(barcode) {
     const cleanBarcode = normalizeBarcode(barcode);
     if (!cleanBarcode) return;
+
+    const knownMap = await ensureCleanKnownMap();
+    knownMap.delete(cleanBarcode);
+    if (cachedCleanCatalogItems) {
+      cachedCleanCatalogItems = cachedCleanCatalogItems.filter(m => String(m.codigo) !== cleanBarcode);
+    }
 
     const database = await openDB();
     await new Promise((resolve, reject) => {
@@ -1299,12 +1426,28 @@ export const catalogService = {
     return true;
   },
 
-  async getCleanCatalogItems() {
+  async getCleanCatalogItems(options = {}) {
+    if (!options?.forceServer) {
+      try {
+        const localItems = cachedCleanCatalogItems || await getAllLocalItems(STORE_CLEAN);
+        if (localItems && localItems.length > 0) {
+          return [...localItems].sort((a, b) => (a.codigo || '').localeCompare(b.codigo || ''));
+        }
+      } catch (_) {}
+    }
+
     try {
       const snap = await getDocs(collection(db, 'catalogo_limpio'));
       const items = snap.docs
         .map(d => ({ codigo: d.id, ...d.data() }))
         .filter(it => it && it.codigo);
+
+      const map = new Map();
+      items.forEach(it => {
+        map.set(String(it.codigo), String(it.descripcion || '').trim().toUpperCase());
+      });
+      cleanKnownMap = map;
+      cachedCleanCatalogItems = items;
 
       const database = await openDB();
       await new Promise((resolve, reject) => {
@@ -1331,6 +1474,13 @@ export const catalogService = {
         .map(d => ({ codigo: d.id, ...d.data() }))
         .filter(it => it && it.codigo);
 
+      const map = new Map();
+      items.forEach(it => {
+        map.set(String(it.codigo), String(it.descripcion || '').trim().toUpperCase());
+      });
+      cleanKnownMap = map;
+      cachedCleanCatalogItems = items;
+
       const database = await openDB();
       await new Promise((resolve, reject) => {
         const tx = database.transaction(STORE_CLEAN, 'readwrite');
@@ -1352,53 +1502,95 @@ export const catalogService = {
   },
 
   subscribeCleanCatalog(onUpdate) {
-    try {
-      return onSnapshot(
-        collection(db, 'catalogo_limpio'),
-        async (snap) => {
-          const database = await openDB();
-          await new Promise((resolve, reject) => {
-            const tx = database.transaction(STORE_CLEAN, 'readwrite');
-            const store = tx.objectStore(STORE_CLEAN);
-
-            snap.docChanges().forEach(change => {
-              const docData = change.doc.data();
-              const item = { codigo: change.doc.id, ...docData };
-              if (change.type === 'removed') {
-                store.delete(change.doc.id);
-                if (memoryCache) {
-                  memoryCache = memoryCache.filter(m => String(m.codigo) !== String(change.doc.id));
-                }
-              } else {
-                store.put(item);
-                if (memoryCache) {
-                  const idx = memoryCache.findIndex(m => String(m.codigo) === String(item.codigo));
-                  if (idx >= 0) {
-                    memoryCache[idx] = item;
-                  } else {
-                    memoryCache.push(item);
-                  }
-                }
-              }
-            });
-
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-          });
-
-          if (onUpdate) {
-            const items = snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
-            onUpdate(items);
+    if (typeof onUpdate === 'function') {
+      cleanCatalogCallbacks.add(onUpdate);
+      if (cachedCleanCatalogItems) {
+        try {
+          onUpdate(cachedCleanCatalogItems);
+        } catch (_) {}
+      } else {
+        getAllLocalItems(STORE_CLEAN).then((localItems) => {
+          if (localItems && localItems.length > 0 && cleanCatalogCallbacks.has(onUpdate)) {
+            onUpdate(localItems);
           }
-        },
-        (err) => {
-          console.warn('Fallback suscripción catalogo_limpio:', err);
-        }
-      );
-    } catch (e) {
-      console.warn('Error suscribiendo a catalogo_limpio en Firebase:', e);
-      return () => {};
+        }).catch(() => {});
+      }
     }
+
+    if (!globalCleanCatalogUnsub && isFirebaseConfigured && db) {
+      try {
+        globalCleanCatalogUnsub = onSnapshot(
+          collection(db, 'catalogo_limpio'),
+          async (snap) => {
+            const changes = snap.docChanges();
+            if (changes.length > 0 || !cleanKnownMap) {
+              const map = new Map();
+              const allDocs = snap.docs.map(d => {
+                const it = { codigo: d.id, ...d.data() };
+                map.set(String(d.id), String(it.descripcion || '').trim().toUpperCase());
+                return it;
+              });
+              cleanKnownMap = map;
+              cachedCleanCatalogItems = allDocs;
+            }
+
+            if (changes.length > 0) {
+              const database = await openDB();
+              await new Promise((resolve, reject) => {
+                const tx = database.transaction(STORE_CLEAN, 'readwrite');
+                const store = tx.objectStore(STORE_CLEAN);
+
+                changes.forEach(change => {
+                  const docData = change.doc.data();
+                  const item = { codigo: change.doc.id, ...docData };
+                  if (change.type === 'removed') {
+                    store.delete(change.doc.id);
+                    if (memoryCache) {
+                      memoryCache = memoryCache.filter(m => String(m.codigo) !== String(change.doc.id));
+                    }
+                  } else {
+                    store.put(item);
+                    if (memoryCache) {
+                      const idx = memoryCache.findIndex(m => String(m.codigo) === String(item.codigo));
+                      if (idx >= 0) {
+                        memoryCache[idx] = item;
+                      } else {
+                        memoryCache.push(item);
+                      }
+                    }
+                  }
+                });
+
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+              });
+            }
+
+            const items = cachedCleanCatalogItems || snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
+            cleanCatalogCallbacks.forEach(cb => {
+              try {
+                cb(items);
+              } catch (_) {}
+            });
+          },
+          (err) => {
+            console.warn('Fallback suscripción catalogo_limpio:', err);
+          }
+        );
+      } catch (e) {
+        console.warn('Error suscribiendo a catalogo_limpio en Firebase:', e);
+      }
+    }
+
+    return () => {
+      if (typeof onUpdate === 'function') {
+        cleanCatalogCallbacks.delete(onUpdate);
+      }
+      if (cleanCatalogCallbacks.size === 0 && typeof globalCleanCatalogUnsub === 'function') {
+        globalCleanCatalogUnsub();
+        globalCleanCatalogUnsub = null;
+      }
+    };
   },
 
   async searchMedicines(query) {

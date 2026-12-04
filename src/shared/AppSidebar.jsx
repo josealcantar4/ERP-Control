@@ -26,6 +26,8 @@ import { AboutModal } from './AboutModal';
 import { ModalDialog } from './ModalDialog';
 import { useBodyScrollLock } from '../hooks';
 import { playSuccessSound } from '../modules/transferencias';
+import { pushNotificationService } from './pushNotificationService';
+import { userService } from '../modules/usuarios/userService';
 
 function IOSSwitch({ checked, onChange, disabled = false, size = 'md' }) {
   return (
@@ -132,7 +134,7 @@ export function AppSidebar({
       return;
     }
     try {
-      const res = await Notification.requestPermission();
+      const res = await pushNotificationService.requestAndRegisterPush(userService.getCurrentUser());
       setNotificationStatus(res);
       if (res === 'granted') {
         playSuccessSound();

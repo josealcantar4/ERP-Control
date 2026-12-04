@@ -22,7 +22,8 @@ import {
   ScreenRefreshSpinner,
   LogoutLoadingScreen,
   NotificationsModal,
-  transitionView
+  transitionView,
+  pushNotificationService
 } from './shared';
 
 export default function App() {
@@ -71,11 +72,15 @@ export default function App() {
 
   useEffect(() => {
     if (!currentUser) return;
-    const unsub = userPreferencesService.subscribeUserPreferences(currentUser, (newPrefs) => {
+    const unsubPrefs = userPreferencesService.subscribeUserPreferences(currentUser, (newPrefs) => {
       setUserPreferences(newPrefs);
     });
+    const unsubUser = userService.subscribeCurrentUser(currentUser, (updatedUser) => {
+      setCurrentUser(updatedUser);
+    });
     return () => {
-      if (unsub) unsub();
+      if (unsubPrefs) unsubPrefs();
+      if (unsubUser) unsubUser();
     };
   }, [currentUser?.id, currentUser?.username]);
 
@@ -121,7 +126,6 @@ export default function App() {
 
       const unsubClean = catalogService.subscribeCleanCatalog();
       const unsubRelated = catalogService.subscribeRelatedCodes();
-      catalogService.syncRelatedCodesFromFirestore().catch(() => {});
 
       return () => {
         if (unsubMaterial) unsubMaterial();
@@ -164,7 +168,7 @@ export default function App() {
     if (isCatalogSyncingRef.current) return;
 
     const now = Date.now();
-    if (!force && (now - lastCatalogCheckTimeRef.current < 4000)) {
+    if (!force && (now - lastCatalogCheckTimeRef.current < 60000)) {
       return;
     }
     lastCatalogCheckTimeRef.current = now;
@@ -274,9 +278,17 @@ export default function App() {
       return;
     }
 
+    // Al navegar entre pantallas (force === false), los listeners onSnapshot + persistentLocalCache
+    // ya mantienen los datos sincronizados en tiempo real sin necesidad de re-consultar colecciones enteras con getDocs.
+    if (!force) {
+      transferService.syncOfflineOrders().catch(() => {});
+      setIsScreenUpdating(false);
+      return;
+    }
+
     const now = Date.now();
     const lastTime = lastScreenRefreshTimeRef.current[screen] || 0;
-    if (!force && (isScreenRefreshingRef.current || (now - lastTime < 4000))) {
+    if (isScreenRefreshingRef.current || (now - lastTime < 4000)) {
       return;
     }
 
@@ -339,12 +351,11 @@ export default function App() {
     const handleFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
         runCatalogAutoSync();
-        catalogService.syncRelatedCodesFromFirestore().catch(() => {});
       }
     };
 
     const handleOnline = () => {
-      catalogService.syncRelatedCodesFromFirestore().catch(() => {});
+      transferService.syncOfflineOrders().catch(() => {});
     };
 
     window.addEventListener('focus', handleFocusOrVisible);
@@ -354,9 +365,8 @@ export default function App() {
     const intervalId = setInterval(() => {
       if (document.visibilityState === 'visible') {
         runCatalogAutoSync();
-        catalogService.syncRelatedCodesFromFirestore().catch(() => {});
       }
-    }, 60000);
+    }, 600000);
 
     return () => {
       window.removeEventListener('focus', handleFocusOrVisible);
@@ -368,9 +378,49 @@ export default function App() {
 
   useEffect(() => {
     if ('Notification' in window && Notification.permission !== 'granted' && Notification.permission !== 'denied') {
-      Notification.requestPermission();
+      Notification.requestPermission().then((res) => {
+        if (res === 'granted') {
+          const active = userService.getCurrentUser();
+          if (active?.username) {
+            pushNotificationService.syncPushToken(active);
+          }
+        }
+      }).catch(() => {});
     }
   }, []);
+
+  useEffect(() => {
+    if (currentUser?.username) {
+      pushNotificationService.syncPushToken(currentUser);
+    }
+  }, [currentUser]);
+
+  const openPushTarget = useCallback((screen, orderId) => {
+    if (!screen) return;
+    setCurrentScreen(screen);
+    localStorage.setItem('currentScreen', screen);
+    if (orderId) {
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('erp_open_solicitud', {
+          detail: { screen, orderId }
+        }));
+      }, 280);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.serviceWorker) return;
+    const handleSwMessage = (event) => {
+      if (event.data?.type === 'ERP_PUSH_CLICK') {
+        const { screen, orderId } = event.data;
+        if (screen) {
+          openPushTarget(screen, orderId);
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+  }, [openPushTarget]);
 
   const navigateTo = (screen, customDirection = null) => {
     setIsSidebarOpen(false);
@@ -406,10 +456,17 @@ export default function App() {
       if (savedUser && auth.currentUser) {
         setCurrentUser(savedUser);
 
+        const urlParams = new URLSearchParams(window.location.search);
+        const pushScreen = urlParams.get('screen');
+        const pushOrderId = urlParams.get('orderId');
+
         const storedScreen = localStorage.getItem('currentScreen');
         let targetScreen = 'dashboard';
 
-        if (storedScreen) {
+        if (pushScreen && ['solicitar', 'despachar', 'recibir', 'material', 'admin'].includes(pushScreen)) {
+          targetScreen = pushScreen;
+          window.history.replaceState({}, '', '/');
+        } else if (storedScreen) {
           targetScreen = storedScreen;
         } else if (savedUser.roles?.length === 1) {
           if (savedUser.roles[0] === 'solicitar') targetScreen = 'solicitar';
@@ -420,6 +477,14 @@ export default function App() {
 
         setCurrentScreen(targetScreen);
         localStorage.setItem('currentScreen', targetScreen);
+
+        if (pushScreen && pushOrderId) {
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('erp_open_solicitud', {
+              detail: { screen: pushScreen, orderId: pushOrderId }
+            }));
+          }, 350);
+        }
 
         performScreenRefresh(targetScreen);
 
@@ -473,7 +538,7 @@ export default function App() {
     runCatalogAutoSync();
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     if (isLoggingOutRef.current) return;
     isLoggingOutRef.current = true;
 
@@ -493,6 +558,7 @@ export default function App() {
     setIsLoggingOut(true);
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
 
+    await pushNotificationService.unregisterPushToken();
     userService.logout();
     transferService.resetSolicitudesSubscription();
     sessionStorage.removeItem('erp_recibir_order_id');
@@ -582,7 +648,7 @@ export default function App() {
 
             transferService.unlockAudioEngine();
             if ('Notification' in window && Notification.permission === 'default') {
-              Notification.requestPermission();
+              pushNotificationService.requestAndRegisterPush(currentUser);
             }
             if (currentUser) {
               const latestSolicitudes = transferService.getLocalSolicitudes();
@@ -635,6 +701,7 @@ export default function App() {
       <TransferDetailModal
         isOpen={Boolean(notificationDetailTransfer)}
         solicitud={notificationDetailTransfer}
+        currentUser={currentUser}
         onClose={() => {
           if (notificationDetailTransfer?.id) {
             dismissNotification(`tr-falt-${notificationDetailTransfer.id}`);

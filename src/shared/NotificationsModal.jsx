@@ -22,6 +22,8 @@ import {
   unlockAudioEngine,
   dismissNotification
 } from '../modules/transferencias';
+import { pushNotificationService } from './pushNotificationService';
+import { userService } from '../modules/usuarios/userService';
 
 export function NotificationsModal({
   isOpen,
@@ -61,7 +63,7 @@ export function NotificationsModal({
     unlockAudioEngine();
     if (typeof window !== 'undefined' && 'Notification' in window) {
       try {
-        const res = await Notification.requestPermission();
+        const res = await pushNotificationService.requestAndRegisterPush(userService.getCurrentUser());
         setPermissionState(res);
         if (res === 'granted') {
           playNotificationSound();

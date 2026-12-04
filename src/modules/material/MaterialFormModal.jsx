@@ -2,11 +2,18 @@
  * Modal con formulario para registrar una nueva entrega o préstamo de material con especificación de responsable y vigencia.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Calendar, User, Package, Check, AlertCircle, PlusCircle, Building2, Tag, Minus, Plus } from 'lucide-react';
+import { X, Calendar, User, Package, Check, AlertCircle, PlusCircle, Building2, Tag, Minus, Plus, Search, Briefcase, RotateCcw } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
-import { FloatingInput, playSuccessSound } from '../../shared';
+import { FloatingInput, MarqueeSearchInput, playSuccessSound } from '../../shared';
+
+const normalizeSearchText = (str = '') =>
+  String(str)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 
 export function MaterialFormModal({
   isOpen,
@@ -37,54 +44,126 @@ export function MaterialFormModal({
     notas: ''
   });
 
+  const [selectedPerson, setSelectedPerson] = useState(null);
+  const [personQuery, setPersonQuery] = useState('');
+  const [isPersonSearchFocused, setIsPersonSearchFocused] = useState(false);
+  const [isCantidadFocused, setIsCantidadFocused] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [cantidadRaw, setCantidadRaw] = useState('1');
 
-  useEffect(() => {
-    if (isOpen) {
-      if (editingItem) {
-        setFormData({
-          tipoControl: editingItem.tipoControl || '',
-          personal: editingItem.personal || '',
-          area: editingItem.area || '',
-          descripcion: editingItem.descripcion || '',
-          cantidad: editingItem.cantidad || 1,
-          fechaEntrega: editingItem.fechaEntrega || new Date().toISOString().split('T')[0],
-          requiereReemplazo: Boolean(editingItem.requiereReemplazo),
-          fechaReemplazo: editingItem.fechaReemplazo || '',
-          estado: editingItem.estado || 'activo',
-          notas: editingItem.notas || ''
-        });
-        setCantidadRaw(String(editingItem.cantidad || 1));
-      } else {
-        setFormData({
-          tipoControl: tipos.length > 0 ? tipos[0].nombre : '',
-          personal: personalList.length > 0 ? personalList[0].nombre : '',
-          area: areasList.length > 0 ? areasList[0].nombre : '',
-          descripcion: '',
-          cantidad: 1,
-          fechaEntrega: new Date().toISOString().split('T')[0],
-          requiereReemplazo: false,
-          fechaReemplazo: '',
-          estado: 'activo',
-          notas: ''
-        });
-        setCantidadRaw('1');
-      }
-      setErrorMsg('');
-      setIsSubmitting(false);
-    }
-  }, [isOpen, editingItem, tipos, personalList, areasList]);
+  const personPickerRef = useRef(null);
+  const wasOpenRef = useRef(false);
+  const prevEditingIdRef = useRef(null);
 
-  const handlePersonalChange = (selectedPersonName) => {
-    const found = personalList.find(p => p.nombre === selectedPersonName);
+  useEffect(() => {
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      prevEditingIdRef.current = null;
+      return;
+    }
+
+    const editingId = editingItem?.id || null;
+    if (wasOpenRef.current && prevEditingIdRef.current === editingId) {
+      return;
+    }
+    wasOpenRef.current = true;
+    prevEditingIdRef.current = editingId;
+
+    if (editingItem) {
+      const targetName = (editingItem.personal || '').trim().toLowerCase();
+      const matched = personalList.find(
+        (p) => (p.nombre || '').trim().toLowerCase() === targetName
+      );
+      const resolvedArea = (matched?.area || editingItem.area || '').trim();
+
+      if (matched) {
+        setSelectedPerson(matched);
+      } else if (editingItem.personal?.trim()) {
+        setSelectedPerson({
+          nombre: editingItem.personal.trim(),
+          puesto: '',
+          area: resolvedArea,
+          isUnregistered: true
+        });
+      } else {
+        setSelectedPerson(null);
+      }
+
+      setPersonQuery('');
+      setIsPersonSearchFocused(false);
+      setFormData({
+        tipoControl: editingItem.tipoControl || '',
+        personal: matched?.nombre || editingItem.personal || '',
+        area: resolvedArea,
+        descripcion: editingItem.descripcion || '',
+        cantidad: editingItem.cantidad || 1,
+        fechaEntrega: editingItem.fechaEntrega || new Date().toISOString().split('T')[0],
+        requiereReemplazo: Boolean(editingItem.requiereReemplazo),
+        fechaReemplazo: editingItem.fechaReemplazo || '',
+        estado: editingItem.estado || 'activo',
+        notas: editingItem.notas || ''
+      });
+      setCantidadRaw(String(editingItem.cantidad || 1));
+    } else {
+      setSelectedPerson(null);
+      setPersonQuery('');
+      setIsPersonSearchFocused(false);
+      setFormData({
+        tipoControl: tipos.length > 0 ? tipos[0].nombre : '',
+        personal: '',
+        area: '',
+        descripcion: '',
+        cantidad: 1,
+        fechaEntrega: new Date().toISOString().split('T')[0],
+        requiereReemplazo: false,
+        fechaReemplazo: '',
+        estado: 'activo',
+        notas: ''
+      });
+      setCantidadRaw('1');
+    }
+    setErrorMsg('');
+    setIsSubmitting(false);
+  }, [isOpen, editingItem, tipos, personalList]);
+
+  const filteredPersonal = useMemo(() => {
+    const q = normalizeSearchText(personQuery);
+    if (!q) return personalList;
+    return personalList.filter((p) => {
+      const n = normalizeSearchText(p.nombre);
+      const pu = normalizeSearchText(p.puesto);
+      const ar = normalizeSearchText(p.area);
+      return n.includes(q) || pu.includes(q) || ar.includes(q);
+    });
+  }, [personalList, personQuery]);
+
+  const handleSelectPerson = (person) => {
+    setSelectedPerson(person);
+    setPersonQuery('');
+    setIsPersonSearchFocused(false);
     setFormData(prev => ({
       ...prev,
-      personal: selectedPersonName,
-      area: (found && found.area) ? found.area : prev.area
+      personal: person.nombre,
+      area: (person.area || '').trim()
+    }));
+    setErrorMsg('');
+  };
+
+  const handleResetPerson = () => {
+    setSelectedPerson(null);
+    setPersonQuery('');
+    setIsPersonSearchFocused(true);
+    setFormData(prev => ({
+      ...prev,
+      personal: '',
+      area: ''
     }));
   };
+
+  const showAreaFallbackSelect =
+    personalList.length === 0 ||
+    Boolean(selectedPerson && (selectedPerson.isUnregistered || !selectedPerson.area?.trim()));
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -95,7 +174,11 @@ export function MaterialFormModal({
       return;
     }
     if (!formData.personal?.trim()) {
-      setErrorMsg('Indica a qué persona se le entrega el material.');
+      setErrorMsg(
+        personalList.length > 0
+          ? 'Busca y selecciona de la lista a qué persona se le entrega el material.'
+          : 'Indica a qué persona se le entrega el material.'
+      );
       return;
     }
     if (!formData.area?.trim()) {
@@ -180,15 +263,15 @@ export function MaterialFormModal({
 
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="font-semibold text-slate-700 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
-                <Tag className="w-3.5 h-3.5 text-blue-600" />
+              <label className="font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                <Tag className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                 Tipo de Control *
               </label>
               {onOpenManageTipos && (
                 <button
                   type="button"
                   onClick={onOpenManageTipos}
-                  className="text-blue-600 hover:text-blue-800 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                  className="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
                 >
                   <PlusCircle className="w-3 h-3" />
                   <span>Gestionar Tipos</span>
@@ -198,7 +281,7 @@ export function MaterialFormModal({
             <select
               value={formData.tipoControl}
               onChange={(e) => setFormData({ ...formData, tipoControl: e.target.value })}
-              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-slate-900 text-xs focus:outline-none focus:bg-white focus:border-blue-500 transition-colors"
+              className="w-full bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-2xl px-3.5 py-2.5 text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition-colors"
             >
               <option value="">-- Seleccionar Tipo de Control --</option>
               {tipos.map((t) => (
@@ -207,37 +290,148 @@ export function MaterialFormModal({
             </select>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-3">
             <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="font-semibold text-slate-700 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
-                  <User className="w-3.5 h-3.5 text-indigo-600" />
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                  <User className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
                   A quién se le brinda *
                 </label>
                 {onOpenManagePersonal && (
                   <button
                     type="button"
                     onClick={onOpenManagePersonal}
-                    className="text-indigo-600 hover:text-indigo-800 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                    className="text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
                   >
                     <PlusCircle className="w-3 h-3" />
                     <span>Persona</span>
                   </button>
                 )}
               </div>
-              {personalList.length > 0 ? (
-                <select
-                  value={formData.personal}
-                  onChange={(e) => handlePersonalChange(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-slate-900 text-xs focus:outline-none focus:bg-white focus:border-blue-500 transition-colors"
+
+              {selectedPerson ? (
+                <div className="p-3 bg-indigo-50/70 dark:bg-indigo-950/35 rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 flex items-center justify-between gap-3 animate-fade-in">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                        {selectedPerson.nombre}
+                      </span>
+                      {selectedPerson.isUnregistered && (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
+                          No registrada
+                        </span>
+                      )}
+                    </div>
+                    {(selectedPerson.puesto || selectedPerson.area || formData.area) && (
+                      <div className="flex items-center gap-2 flex-wrap text-[11px]">
+                        {selectedPerson.puesto && (
+                          <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                            <Briefcase className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>{selectedPerson.puesto}</span>
+                          </span>
+                        )}
+                        {(selectedPerson.area || formData.area) && (
+                          <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 rounded-lg border border-emerald-200/80 dark:border-emerald-500/30">
+                            <Building2 className="w-3 h-3 shrink-0" />
+                            <span>{selectedPerson.area || formData.area}</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleResetPerson}
+                    className="p-1.5 sm:px-2.5 sm:py-1.5 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 rounded-xl transition-colors cursor-pointer shrink-0 flex items-center gap-1 text-[11px] font-semibold"
+                    title="Cambiar persona"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Cambiar</span>
+                  </button>
+                </div>
+              ) : personalList.length > 0 ? (
+                <div
+                  ref={personPickerRef}
+                  onBlur={(e) => {
+                    if (!personPickerRef.current?.contains(e.relatedTarget)) {
+                      setIsPersonSearchFocused(false);
+                    }
+                  }}
+                  className="relative z-40"
                 >
-                  <option value="">-- Seleccionar Persona --</option>
-                  {personalList.map((p) => (
-                    <option key={p.id} value={p.nombre}>
-                      {p.nombre} {p.puesto ? `(${p.puesto})` : ''}
-                    </option>
-                  ))}
-                </select>
+                  <MarqueeSearchInput
+                    name="material-recipient-lookup"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    label="Buscar persona por nombre, puesto o área"
+                    placeholder="Escribe nombre, puesto o área..."
+                    value={personQuery}
+                    onChange={(e) => {
+                      setPersonQuery(e.target.value);
+                      setIsPersonSearchFocused(true);
+                    }}
+                    onFocus={() => setIsPersonSearchFocused(true)}
+                    onClear={() => setPersonQuery('')}
+                    icon={Search}
+                  />
+
+                  {(isPersonSearchFocused || personQuery.trim().length > 0) && (
+                    <div className="absolute left-0 right-0 top-full mt-1.5 z-50 max-h-52 overflow-y-auto overscroll-contain space-y-1 p-1.5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl shadow-slate-900/20 dark:shadow-black/60 animate-fade-in">
+                      {filteredPersonal.length > 0 ? (
+                        filteredPersonal.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleSelectPerson(p)}
+                            className="w-full text-left p-2.5 rounded-xl hover:bg-slate-100/90 dark:hover:bg-slate-800/80 border border-transparent hover:border-slate-200 dark:hover:border-slate-700 transition-all flex items-center justify-between gap-2 group cursor-pointer"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 block truncate">
+                                {p.nombre}
+                              </span>
+                              {(p.puesto || p.area) && (
+                                <div className="flex items-center gap-2 flex-wrap text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                  {p.puesto && (
+                                    <span className="inline-flex items-center gap-1">
+                                      <Briefcase className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                                      <span>{p.puesto}</span>
+                                    </span>
+                                  )}
+                                  {p.area && (
+                                    <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 bg-indigo-50/80 dark:bg-indigo-950/50 px-1.5 py-0.5 rounded-md border border-indigo-100 dark:border-indigo-500/30">
+                                      <Building2 className="w-2.5 h-2.5 shrink-0" />
+                                      <span>{p.area}</span>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                            <Check className="w-3.5 h-3.5 text-slate-300 dark:text-slate-500 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 shrink-0" />
+                          </button>
+                        ))
+                      ) : (
+                        <div className="p-3 text-center space-y-1.5">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            No se encontraron personas que coincidan con &ldquo;{personQuery}&rdquo;.
+                          </p>
+                          {onOpenManagePersonal && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={onOpenManagePersonal}
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                            >
+                              <PlusCircle className="w-3 h-3" />
+                              <span>Registrar nueva persona</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               ) : (
                 <FloatingInput
                   label="A quién se le brinda"
@@ -249,25 +443,32 @@ export function MaterialFormModal({
               )}
             </div>
 
-            <div>
-              <label className="font-semibold text-slate-700 uppercase tracking-wider text-[11px] mb-1 flex items-center gap-1.5">
-                <Building2 className="w-3.5 h-3.5 text-emerald-600" />
-                Área del Personal *
-              </label>
-              <select
-                value={formData.area}
-                onChange={(e) => setFormData({ ...formData, area: e.target.value })}
-                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-slate-900 text-xs focus:outline-none focus:bg-white focus:border-blue-500 transition-colors"
-              >
-                <option value="">-- Seleccionar Área --</option>
-                {areasList.map((a) => (
-                  <option key={a.id} value={a.nombre}>{a.nombre}</option>
-                ))}
-              </select>
-            </div>
+            {showAreaFallbackSelect && (
+              <div className="animate-fade-in">
+                <label className="font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider text-[11px] mb-1 flex items-center gap-1.5">
+                  <Building2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  Área del Personal *
+                </label>
+                <select
+                  value={formData.area}
+                  onChange={(e) => setFormData({ ...formData, area: e.target.value })}
+                  className="w-full bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-2xl px-3.5 py-2.5 text-slate-900 dark:text-slate-100 text-xs focus:outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition-colors"
+                >
+                  <option value="">-- Seleccionar Área --</option>
+                  {areasList.map((a) => (
+                    <option key={a.id} value={a.nombre}>{a.nombre}</option>
+                  ))}
+                </select>
+                {selectedPerson && !selectedPerson.isUnregistered && !selectedPerson.area?.trim() && (
+                  <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1 pl-1">
+                    Esta persona no tiene área habitual registrada en el directorio; selecciona el área para esta entrega.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
             <div className="sm:col-span-2">
               <FloatingInput
                 label="Herramienta / Material Entregado"
@@ -278,56 +479,68 @@ export function MaterialFormModal({
               />
             </div>
 
-            <div>
-              <label className="block font-semibold text-slate-700 dark:text-slate-300 uppercase tracking-wider text-[11px] mb-1">
-                Cantidad *
-              </label>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = Math.max(1, (formData.cantidad || 1) - 1);
-                    setFormData({ ...formData, cantidad: next });
-                    setCantidadRaw(String(next));
-                  }}
-                  disabled={formData.cantidad <= 1}
-                  className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-40 text-slate-700 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer shrink-0 border border-transparent dark:border-slate-700"
-                >
-                  <Minus className="w-3.5 h-3.5" />
-                </button>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  value={cantidadRaw}
-                  onChange={(e) => {
-                    const raw = e.target.value.replace(/[^0-9]/g, '');
-                    setCantidadRaw(raw);
-                    const parsed = parseInt(raw, 10);
-                    if (!isNaN(parsed) && parsed >= 1) {
-                      setFormData({ ...formData, cantidad: parsed });
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = parseInt(cantidadRaw, 10);
-                    const valid = !isNaN(parsed) && parsed >= 1 ? parsed : 1;
-                    setFormData({ ...formData, cantidad: valid });
-                    setCantidadRaw(String(valid));
-                  }}
-                  className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-2xl px-3.5 py-2.5 text-slate-900 dark:text-slate-100 text-sm text-center focus:outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 font-mono font-bold"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = (formData.cantidad || 1) + 1;
-                    setFormData({ ...formData, cantidad: next });
-                    setCantidadRaw(String(next));
-                  }}
-                  className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer shrink-0 border border-transparent dark:border-slate-700"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
-              </div>
+            <div
+              className={`relative flex items-center justify-between h-[42px] bg-white dark:bg-slate-900 rounded-2xl px-1.5 transition-all duration-200 ${
+                isCantidadFocused
+                  ? 'border-2 border-blue-500 shadow-sm'
+                  : 'border border-slate-300 dark:border-slate-600 hover:border-slate-400 dark:hover:border-slate-500'
+              }`}
+            >
+              <span
+                className={`absolute left-3 top-0 -translate-y-1/2 bg-white dark:bg-slate-900 px-1 text-[10px] font-bold rounded-md pointer-events-none select-none z-10 transition-colors ${
+                  isCantidadFocused
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Cantidad <span className="text-red-500 ml-0.5">*</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = Math.max(1, (formData.cantidad || 1) - 1);
+                  setFormData({ ...formData, cantidad: next });
+                  setCantidadRaw(String(next));
+                }}
+                disabled={formData.cantidad <= 1}
+                className="w-7 h-7 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-40 text-slate-700 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                value={cantidadRaw}
+                onFocus={() => setIsCantidadFocused(true)}
+                onChange={(e) => {
+                  const raw = e.target.value.replace(/[^0-9]/g, '');
+                  setCantidadRaw(raw);
+                  const parsed = parseInt(raw, 10);
+                  if (!isNaN(parsed) && parsed >= 1) {
+                    setFormData({ ...formData, cantidad: parsed });
+                  }
+                }}
+                onBlur={() => {
+                  setIsCantidadFocused(false);
+                  const parsed = parseInt(cantidadRaw, 10);
+                  const valid = !isNaN(parsed) && parsed >= 1 ? parsed : 1;
+                  setFormData({ ...formData, cantidad: valid });
+                  setCantidadRaw(String(valid));
+                }}
+                className="flex-1 min-w-0 bg-transparent px-1 text-slate-900 dark:text-slate-100 text-sm text-center outline-none font-mono font-bold"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const next = (formData.cantidad || 1) + 1;
+                  setFormData({ ...formData, cantidad: next });
+                  setCantidadRaw(String(next));
+                }}
+                className="w-7 h-7 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
 

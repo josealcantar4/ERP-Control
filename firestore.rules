@@ -51,6 +51,10 @@ service cloud.firestore {
       allow read, write: if isAuthenticated();
     }
 
+    match /fcm_tokens/{tokenId} {
+      allow read, write: if isAuthenticated();
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

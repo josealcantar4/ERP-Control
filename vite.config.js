@@ -20,6 +20,8 @@ export default defineConfig({
         manualChunks: (id) => {
           if (id.includes('node_modules')) {
             if (id.includes('firebase')) return 'vendor-firebase';
+            if (id.includes('exceljs')) return 'vendor-exceljs';
+            if (id.includes('jspdf')) return 'vendor-pdf';
             if (id.includes('xlsx')) return 'vendor-xlsx';
             if (id.includes('html5-qrcode')) return 'vendor-scanner';
             if (id.includes('lucide-react')) return 'vendor-icons';

@@ -28,6 +28,11 @@ import {
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState(null);
+  const currentUserRef = useRef(currentUser);
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+  const currentUsername = currentUser?.username || '';
   const [currentScreen, setCurrentScreen] = useState(() => {
     return localStorage.getItem('currentScreen') || 'dashboard';
   });
@@ -113,16 +118,20 @@ export default function App() {
   }, [transferNotifications, materialNotifications]);
 
   useEffect(() => {
-    if (currentUser) {
+    if (currentUsername) {
       const unsubMaterial = materialService.subscribeMateriales((items) => {
-        const notifs = materialService.calculateNotifications(items, currentUser);
+        const active = currentUserRef.current;
+        if (!active) return;
+        const notifs = materialService.calculateNotifications(items, active);
         setMaterialNotifications(notifs);
       });
 
       const unsubSolicitudes = transferService.subscribeSolicitudes((solicitudes) => {
-        const notifs = transferService.calculateTransferNotifications(solicitudes, currentUser);
+        const active = currentUserRef.current;
+        if (!active) return;
+        const notifs = transferService.calculateTransferNotifications(solicitudes, active);
         setTransferNotifications(notifs);
-      }, currentUser);
+      }, currentUserRef.current);
 
       const unsubClean = catalogService.subscribeCleanCatalog();
       const unsubRelated = catalogService.subscribeRelatedCodes();
@@ -138,6 +147,16 @@ export default function App() {
       setMaterialNotifications([]);
       setTransferNotifications([]);
     }
+  }, [currentUsername]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    setTransferNotifications(
+      transferService.calculateTransferNotifications(transferService.getLocalSolicitudes(), currentUser)
+    );
+    setMaterialNotifications(
+      materialService.calculateNotifications(materialService.getLocalMateriales(), currentUser)
+    );
   }, [currentUser]);
 
   useEffect(() => {
@@ -270,7 +289,7 @@ export default function App() {
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, [currentUser, runCatalogAutoSync]);
+  }, [currentUsername, runCatalogAutoSync]);
 
   const performScreenRefresh = useCallback(async (screen, force = false) => {
     if (!screen || screen === 'upload-catalog') {
@@ -301,14 +320,10 @@ export default function App() {
       if (screen === 'solicitar') {
         await Promise.all([
           transferService.refreshSolicitudes(),
-          userService.getMatrizDestinatarios(),
-          catalogService.syncRelatedCodesFromFirestore().catch(() => {})
+          userService.getMatrizDestinatarios()
         ]);
       } else if (screen === 'despachar' || screen === 'recibir') {
-        await Promise.all([
-          transferService.refreshSolicitudes(),
-          catalogService.syncRelatedCodesFromFirestore().catch(() => {})
-        ]);
+        await transferService.refreshSolicitudes();
       } else if (screen === 'admin') {
         await Promise.all([
           userService.refreshUsers(),
@@ -322,9 +337,7 @@ export default function App() {
       } else if (screen === 'dashboard') {
         await Promise.all([
           transferService.refreshSolicitudes(),
-          userService.getMatrizDestinatarios(),
-          materialService.refreshAll(),
-          catalogService.syncRelatedCodesFromFirestore().catch(() => {})
+          userService.getMatrizDestinatarios()
         ]);
       }
     } catch (err) {

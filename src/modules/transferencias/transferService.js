@@ -4,7 +4,7 @@
 
 import { db, isFirebaseConfigured } from '../../config/firebase';
 import {
-  collection, doc, setDoc, getDoc, deleteDoc, onSnapshot, query, orderBy, getDocs
+  collection, doc, setDoc, getDoc, deleteDoc, onSnapshot, query, orderBy, getDocs, limit, where
 } from 'firebase/firestore';
 import { catalogService } from '../catalogo/catalogService';
 import { soundSettingsService } from '../../shared/soundSettingsService';
@@ -1473,16 +1473,27 @@ function getActiveUserForNotifications() {
   return cachedActiveUser || {};
 }
 
-function reconcileRemoteSolicitudes(snap, purgeFn) {
-  const isFromCache = Boolean(snap.metadata?.fromCache);
+const SOLICITUDES_RECENT_LIMIT = 200;
+const SOLICITUDES_REFRESH_LIMIT = 80;
+const ACTIVE_ESTADOS = [
+  'borrador',
+  'enviada',
+  'en_despacho',
+  'completada',
+  'recibida_incompleta',
+  'faltantes_despachados',
+];
+const ACTIVE_ESTADOS_SET = new Set(ACTIVE_ESTADOS);
+
+function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
   const deletedIds = getDeletedSolicitudesIds();
   const remoteMap = new Map();
-  const validItems = [];
   const emptyDraftIds = [];
 
-  snap.docs.forEach((d) => {
-    remoteHasPendingMap.set(d.id, Boolean(d.metadata?.hasPendingWrites));
-    const item = { id: d.id, ...d.data() };
+  docsIterable.forEach((d) => {
+    const hasPending = typeof d.data === 'function' ? Boolean(d.metadata?.hasPendingWrites) : false;
+    remoteHasPendingMap.set(d.id, hasPending);
+    const item = typeof d.data === 'function' ? { id: d.id, ...d.data() } : d;
 
     if (deletedIds.has(item.id)) {
       if (!isFromCache && isFirebaseConfigured) {
@@ -1598,158 +1609,224 @@ function reconcileRemoteSolicitudes(snap, purgeFn) {
   localMap.forEach((localItem, id) => {
     if (deletedIds.has(id)) return;
     if (!remoteMap.has(id)) {
-      if (localItem.estado !== 'borrador' || pendingSyncMap.has(id)) {
+      if (pendingSyncMap.has(id)) {
         validItems.push(localItem);
         if (!isFromCache && isFirebaseConfigured && !pendingDraftTimers.has(id) && !isWriteInFlight(id)) {
           queueFirestoreWrite(id, localItem);
         }
+      } else if (localItem.estado !== 'borrador' && !ACTIVE_ESTADOS_SET.has(localItem.estado)) {
+        // Pedido cerrado antiguo fuera de la ventana reciente: se conserva localmente sin reescribir en Firestore
+        validItems.push(localItem);
+      } else if (isFromCache && ACTIVE_ESTADOS_SET.has(localItem.estado)) {
+        validItems.push(localItem);
       }
     }
   });
 
+  validItems.sort((a, b) => new Date(b.fecha || 0).getTime() - new Date(a.fecha || 0).getTime());
+
   return { isFromCache, validItems };
+}
+
+function notifySolicitudDocChanges(snap) {
+  const activeUser = getActiveUserForNotifications();
+  const uName = (activeUser.username || '').toLowerCase();
+
+  snap.docChanges().forEach(change => {
+    if (change.type !== 'added' && change.type !== 'modified') return;
+    const data = change.doc.data();
+    const docId = change.doc.id;
+    if (!data || data.estado === 'borrador') return;
+
+    const prevStatus = knownDocStates.get(docId);
+    knownDocStates.set(docId, data.estado);
+
+    if (change.type === 'modified' && prevStatus === data.estado) {
+      return;
+    }
+
+    const notifKey = `solicitud_${docId}_${data.estado}`;
+    if (hasEventBeenNotified(notifKey)) {
+      return;
+    }
+
+    const folioTxt = data.folio || 'Sin Folio';
+    const solUser = (data.usuarioSolicitante || '').toLowerCase();
+    const { recipientSede, recipientArea, dispatchSede, dispatchArea, isDirect } = getTransferParticipants(data);
+
+    if (data.estado === 'enviada' || data.estado === 'en_despacho') {
+      const isForMe = canUserDispatch(data, activeUser) && solUser !== uName;
+      if (isForMe) {
+        markEventAsNotified(notifKey);
+        const fromTxt = recipientArea ? `${recipientSede} (${recipientArea})` : (recipientSede || 'Sucursal');
+        const destTxt = dispatchArea ? ` para ${dispatchArea}` : '';
+        showNotification('Nueva Solicitud Recibida', `${fromTxt} ha solicitado el pedido ${folioTxt}${destTxt}.`);
+      }
+    }
+
+    if (data.estado === 'completada') {
+      const isForMe = canUserReceive(data, activeUser) && (data.usuarioDespacho || '').toLowerCase() !== uName;
+      if (isForMe) {
+        markEventAsNotified(notifKey);
+        const originSender = dispatchSede
+          ? `${dispatchSede}${dispatchArea ? ` (${dispatchArea})` : ''}`
+          : (dispatchArea || 'Bodega');
+        const msg = isDirect
+          ? `${originSender} envió un pedido directo (${folioTxt}) para tu área.`
+          : `Tu pedido ${folioTxt} ha sido enviado por ${originSender}. Listo para recibir.`;
+        showNotification('Pedido Despachado en Camino', msg);
+      }
+    }
+
+    if (data.estado === 'recibida_incompleta') {
+      const isForMe = canUserDispatch(data, activeUser);
+      if (isForMe) {
+        markEventAsNotified(notifKey);
+        const fromTxt = recipientArea ? `${recipientSede} (${recipientArea})` : (recipientSede || 'Sucursal');
+        showNotification('Reporte de Inconsistencia', `${fromTxt} reportó faltantes en el pedido ${folioTxt}.`);
+      }
+    }
+
+    if (data.estado === 'faltantes_despachados') {
+      const isForMe = canUserReceive(data, activeUser);
+      if (isForMe) {
+        markEventAsNotified(notifKey);
+        showNotification('Faltantes Despachados', `Se enviaron los productos faltantes del pedido ${folioTxt}. Revisa la caja entrante.`);
+      }
+    }
+
+    if ((data.estado === 'recibida' || data.estado === 'cerrada_con_faltantes') && (data.reporteFaltantes?.length > 0 || data.resolucionFaltantes)) {
+      const isForMe = canUserDispatch(data, activeUser);
+      if (isForMe) {
+        markEventAsNotified(notifKey);
+        const fromTxt = recipientArea ? `${recipientSede} (${recipientArea})` : (recipientSede || 'Sucursal');
+        const msg = data.estado === 'cerrada_con_faltantes'
+          ? `${fromTxt} finalizó la recepción de faltantes con observaciones. El pedido quedó cerrado.`
+          : `${fromTxt} confirmó la recepción de faltantes del pedido ${folioTxt}.`;
+        showNotification(data.estado === 'cerrada_con_faltantes' ? 'Recepción Finalizada' : 'Faltantes Entregados', msg);
+      }
+    }
+  });
 }
 
 function ensureGlobalSolicitudesSubscription() {
   if (globalSolicitudesUnsub || !isFirebaseConfigured) return;
 
   try {
-    const q = query(collection(db, 'solicitudes'), orderBy('fecha', 'desc'));
-    globalSolicitudesUnsub = onSnapshot(
-      q,
-      { includeMetadataChanges: true },
-      (snap) => {
-        if (isInitialSolicitudesLoad) {
-          snap.docs.forEach(d => {
-            const data = d.data();
-            if (data && data.estado) {
-              knownDocStates.set(d.id, data.estado);
-              markEventAsNotified(`solicitud_${d.id}_${data.estado}`);
-            }
-          });
-          isInitialSolicitudesLoad = false;
-        } else {
-          const activeUser = getActiveUserForNotifications();
-          const uName = (activeUser.username || '').toLowerCase();
+    const qRecent = query(collection(db, 'solicitudes'), orderBy('fecha', 'desc'), limit(SOLICITUDES_RECENT_LIMIT));
+    const qActive = query(collection(db, 'solicitudes'), where('estado', 'in', ACTIVE_ESTADOS));
 
-          snap.docChanges().forEach(change => {
-            if (change.type === 'added' || change.type === 'modified') {
-              const data = change.doc.data();
-              const docId = change.doc.id;
-              if (!data || data.estado === 'borrador') return;
+    const recentDocsMap = new Map();
+    const activeDocsMap = new Map();
+    const extraResolvedDocsMap = new Map();
+    let recentReady = false;
+    let activeReady = false;
+    let recentFromCache = true;
+    let activeFromCache = true;
 
-              const prevStatus = knownDocStates.get(docId);
-              knownDocStates.set(docId, data.estado);
+    const emitCombined = () => {
+      if (!recentReady || !activeReady) return;
 
-              if (change.type === 'modified' && prevStatus === data.estado) {
-                return;
-              }
+      const combinedMap = new Map();
+      extraResolvedDocsMap.forEach((docSnap, id) => combinedMap.set(id, docSnap));
+      recentDocsMap.forEach((docSnap, id) => combinedMap.set(id, docSnap));
+      activeDocsMap.forEach((docSnap, id) => combinedMap.set(id, docSnap));
 
-              const notifKey = `solicitud_${docId}_${data.estado}`;
-              if (hasEventBeenNotified(notifKey)) {
-                return;
-              }
-
-              const folioTxt = data.folio || 'Sin Folio';
-              const solUser = (data.usuarioSolicitante || '').toLowerCase();
-              const { recipientSede, recipientArea, dispatchSede, dispatchArea, isDirect } = getTransferParticipants(data);
-
-              if (data.estado === 'enviada' || data.estado === 'en_despacho') {
-                const isForMe = canUserDispatch(data, activeUser) && solUser !== uName;
-
-                if (isForMe) {
-                  markEventAsNotified(notifKey);
-                  const fromTxt = recipientArea
-                    ? `${recipientSede} (${recipientArea})`
-                    : (recipientSede || 'Sucursal');
-                  const destTxt = dispatchArea ? ` para ${dispatchArea}` : '';
-                  showNotification('Nueva Solicitud Recibida', `${fromTxt} ha solicitado el pedido ${folioTxt}${destTxt}.`);
-                }
-              }
-
-              if (data.estado === 'completada') {
-                const isForMe = canUserReceive(data, activeUser) && (data.usuarioDespacho || '').toLowerCase() !== uName;
-
-                if (isForMe) {
-                  markEventAsNotified(notifKey);
-                  const originSender = dispatchSede
-                    ? `${dispatchSede}${dispatchArea ? ` (${dispatchArea})` : ''}`
-                    : (dispatchArea || 'Bodega');
-                  const msg = isDirect
-                    ? `${originSender} envió un pedido directo (${folioTxt}) para tu área.`
-                    : `Tu pedido ${folioTxt} ha sido enviado por ${originSender}. Listo para recibir.`;
-                  showNotification('Pedido Despachado en Camino', msg);
-                }
-              }
-
-              if (data.estado === 'recibida_incompleta') {
-                const isForMe = canUserDispatch(data, activeUser);
-
-                if (isForMe) {
-                  markEventAsNotified(notifKey);
-                  const fromTxt = recipientArea
-                    ? `${recipientSede} (${recipientArea})`
-                    : (recipientSede || 'Sucursal');
-                  showNotification('Reporte de Inconsistencia', `${fromTxt} reportó faltantes en el pedido ${folioTxt}.`);
-                }
-              }
-
-              if (data.estado === 'faltantes_despachados') {
-                const isForMe = canUserReceive(data, activeUser);
-
-                if (isForMe) {
-                  markEventAsNotified(notifKey);
-                  showNotification('Faltantes Despachados', `Se enviaron los productos faltantes del pedido ${folioTxt}. Revisa la caja entrante.`);
-                }
-              }
-
-              if ((data.estado === 'recibida' || data.estado === 'cerrada_con_faltantes') && (data.reporteFaltantes?.length > 0 || data.resolucionFaltantes)) {
-                const isForMe = canUserDispatch(data, activeUser);
-
-                if (isForMe) {
-                  markEventAsNotified(notifKey);
-                  const fromTxt = recipientArea
-                    ? `${recipientSede} (${recipientArea})`
-                    : (recipientSede || 'Sucursal');
-                  const msg = data.estado === 'cerrada_con_faltantes'
-                    ? `${fromTxt} finalizó la recepción de faltantes con observaciones. El pedido quedó cerrado.`
-                    : `${fromTxt} confirmó la recepción de faltantes del pedido ${folioTxt}.`;
-                  showNotification(data.estado === 'cerrada_con_faltantes' ? 'Recepción Finalizada' : 'Faltantes Entregados', msg);
-                }
-              }
-            }
-          });
-        }
-
-        const { isFromCache, validItems } = reconcileRemoteSolicitudes(snap, (ids) => {
-          transferService.purgeEmptyDrafts(ids);
-        });
-
-        cachedSolicitudesList = validItems;
-        saveLocalSolicitudes(validItems);
-
-        activeSolicitudesCallbacks.forEach(cb => {
-          try {
-            cb(validItems);
-          } catch (e) {
-            console.warn('Error en callback de solicitudes:', e);
+      if (isInitialSolicitudesLoad) {
+        combinedMap.forEach((d) => {
+          const data = typeof d.data === 'function' ? d.data() : d;
+          if (data && data.estado) {
+            knownDocStates.set(d.id, data.estado);
+            markEventAsNotified(`solicitud_${d.id}_${data.estado}`);
           }
         });
-
-        if (!isFromCache) {
-          transferService.syncOfflineOrders();
-        }
-      },
-      (err) => {
-        console.warn('Fallback a almacenamiento local de solicitudes en Firebase:', err);
-        const fallback = getLocalSolicitudes();
-        activeSolicitudesCallbacks.forEach(cb => {
-          try {
-            cb(fallback);
-          } catch (_) {}
-        });
+        isInitialSolicitudesLoad = false;
       }
+
+      const isFromCache = recentFromCache || activeFromCache;
+      const { validItems } = reconcileRemoteSolicitudes(combinedMap.values(), isFromCache, (ids) => {
+        transferService.purgeEmptyDrafts(ids);
+      });
+
+      cachedSolicitudesList = validItems;
+      saveLocalSolicitudes(validItems);
+
+      activeSolicitudesCallbacks.forEach(cb => {
+        try {
+          cb(validItems);
+        } catch (e) {
+          console.warn('Error en callback de solicitudes:', e);
+        }
+      });
+
+      if (!isFromCache) {
+        transferService.syncOfflineOrders();
+      }
+    };
+
+    const handleSubError = (err) => {
+      console.warn('Fallback a almacenamiento local de solicitudes en Firebase:', err);
+      const fallback = getLocalSolicitudes();
+      activeSolicitudesCallbacks.forEach(cb => {
+        try {
+          cb(fallback);
+        } catch (_) {}
+      });
+    };
+
+    const unsubRecent = onSnapshot(
+      qRecent,
+      { includeMetadataChanges: true },
+      (snap) => {
+        recentDocsMap.clear();
+        snap.docs.forEach((d) => recentDocsMap.set(d.id, d));
+        recentFromCache = Boolean(snap.metadata?.fromCache);
+        recentReady = true;
+        if (!isInitialSolicitudesLoad) {
+          notifySolicitudDocChanges(snap);
+        }
+        emitCombined();
+      },
+      handleSubError
     );
+
+    const unsubActive = onSnapshot(
+      qActive,
+      { includeMetadataChanges: true },
+      (snap) => {
+        if (!isInitialSolicitudesLoad) {
+          notifySolicitudDocChanges(snap);
+          snap.docChanges().forEach((change) => {
+            if (change.type === 'removed') {
+              const docId = change.doc.id;
+              if (!recentDocsMap.has(docId)) {
+                getDoc(doc(db, 'solicitudes', docId)).then((freshSnap) => {
+                  if (freshSnap.exists()) {
+                    extraResolvedDocsMap.set(docId, freshSnap);
+                    const data = freshSnap.data();
+                    if (data && data.estado) {
+                      knownDocStates.set(docId, data.estado);
+                    }
+                    emitCombined();
+                  }
+                }).catch(() => {});
+              }
+            }
+          });
+        }
+        activeDocsMap.clear();
+        snap.docs.forEach((d) => activeDocsMap.set(d.id, d));
+        activeFromCache = Boolean(snap.metadata?.fromCache);
+        activeReady = true;
+        emitCombined();
+      },
+      handleSubError
+    );
+
+    globalSolicitudesUnsub = () => {
+      try { unsubRecent(); } catch (_) {}
+      try { unsubActive(); } catch (_) {}
+    };
   } catch (err) {
     console.warn('Error iniciando suscripción global de solicitudes en Firebase:', err);
   }
@@ -1824,19 +1901,29 @@ export const transferService = {
     if (isFirebaseConfigured) {
       let timeoutId = null;
       try {
-        const q = query(collection(db, 'solicitudes'), orderBy('fecha', 'desc'));
+        const qRecent = query(collection(db, 'solicitudes'), orderBy('fecha', 'desc'), limit(SOLICITUDES_REFRESH_LIMIT));
+        const qActive = query(collection(db, 'solicitudes'), where('estado', 'in', ACTIVE_ESTADOS));
         const timeoutPromise = new Promise((_, reject) => {
           timeoutId = setTimeout(() => reject(new Error('FIREBASE_REFRESH_TIMEOUT')), 4500);
         });
-        const snap = await Promise.race([getDocs(q), timeoutPromise]);
-        const { isFromCache, validItems } = reconcileRemoteSolicitudes(snap, (ids) => {
+        const [recentSnap, activeSnap] = await Promise.race([
+          Promise.all([getDocs(qRecent), getDocs(qActive)]),
+          timeoutPromise
+        ]);
+
+        const combinedDocsMap = new Map();
+        recentSnap.docs.forEach((d) => combinedDocsMap.set(d.id, d));
+        activeSnap.docs.forEach((d) => combinedDocsMap.set(d.id, d));
+
+        const isFromCache = Boolean(recentSnap.metadata?.fromCache || activeSnap.metadata?.fromCache);
+        const { validItems } = reconcileRemoteSolicitudes(combinedDocsMap.values(), isFromCache, (ids) => {
           this.purgeEmptyDrafts(ids);
         });
 
         cachedSolicitudesList = validItems;
         saveLocalSolicitudes(validItems);
         if (!isFromCache) {
-          this.syncOfflineOrders();
+          this.syncOfflineOrders({ force: true });
         }
         return validItems;
       } catch (err) {

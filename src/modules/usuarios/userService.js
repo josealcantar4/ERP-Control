@@ -661,19 +661,28 @@ export const userService = {
     });
   },
 
-  async getMatrizDestinatarios() {
+  async getMatrizDestinatarios(options = {}) {
+    if (!options?.forceServer && Array.isArray(cachedUsersList) && cachedUsersList.length > 0) {
+      return cachedUsersList.filter(u => {
+        const roles = u.roles || u.rol || [];
+        const hasDespacharRole = roles.includes('despachar');
+        const isAdministrativoArea = String(u.area || '').trim().toLowerCase() === 'administrativo';
+        const isExcluded = Boolean(u.excluirDestinatario);
+        return hasDespacharRole && !isAdministrativoArea && !isExcluded;
+      });
+    }
     try {
       const snap = await getDocs(collection(db, 'usuarios'));
       if (!snap.empty) {
-        return snap.docs
-          .map(d => ({ id: d.id, ...d.data() }))
-          .filter(u => {
-            const roles = u.roles || u.rol || [];
-            const hasDespacharRole      = roles.includes('despachar');
-            const isAdministrativoArea  = String(u.area || '').trim().toLowerCase() === 'administrativo';
-            const isExcluded            = Boolean(u.excluirDestinatario);
-            return hasDespacharRole && !isAdministrativoArea && !isExcluded;
-          });
+        const mapped = snap.docs.map(mapUserDoc);
+        cachedUsersList = mapped;
+        return mapped.filter(u => {
+          const roles = u.roles || u.rol || [];
+          const hasDespacharRole = roles.includes('despachar');
+          const isAdministrativoArea = String(u.area || '').trim().toLowerCase() === 'administrativo';
+          const isExcluded = Boolean(u.excluirDestinatario);
+          return hasDespacharRole && !isAdministrativoArea && !isExcluded;
+        });
       }
     } catch (e) {
       console.warn('Error al obtener destinatarios de Firebase:', e);

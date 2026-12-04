@@ -2,7 +2,7 @@
  * Servicio para la descarga, indexación por lotes en IndexedDB, caché en memoria y búsqueda rápida del catálogo central de productos.
  */
 
-import { doc, getDoc, setDoc, deleteDoc, collection, getDocs, onSnapshot, writeBatch } from 'firebase/firestore';
+import { doc, getDoc, setDoc, deleteDoc, collection, getDocs, onSnapshot, writeBatch, query, where } from 'firebase/firestore';
 import { db, auth, isFirebaseConfigured } from '../../config/firebase';
 import * as XLSX from 'xlsx';
 
@@ -44,6 +44,7 @@ const STORAGE_KEY_DUPLICATES = 'erp_catalog_duplicates_count';
 const STORAGE_KEY_CODE_VERSION = 'erp_catalog_code_version';
 const CURRENT_CODE_VERSION = 'v5_cors_safe_fingerprint';
 const STORAGE_KEY_RELATED = 'erp_catalog_related_codes';
+const STORAGE_KEY_CLEAN_CURSOR = 'erp_clean_catalog_last_updated_at';
 
 let memoryCache = null;
 let relatedMemoryCache = null;
@@ -52,6 +53,18 @@ let cleanKnownMapPromise = null;
 let cachedCleanCatalogItems = null;
 const cleanCatalogCallbacks = new Set();
 let globalCleanCatalogUnsub = null;
+let cleanSubActive = false;
+let cleanSubSubscribersCount = 0;
+
+function getMaxCleanUpdatedAt(items = []) {
+  let maxIso = '';
+  for (const it of items) {
+    if (it && typeof it.updatedAt === 'string' && it.updatedAt > maxIso) {
+      maxIso = it.updatedAt;
+    }
+  }
+  return maxIso;
+}
 const relatedCodesCallbacks = new Set();
 let globalRelatedCodesUnsub = null;
 let globalRelatedAuthUnsub = null;
@@ -1461,6 +1474,13 @@ export const catalogService = {
         tx.onerror = () => reject(tx.error);
       });
 
+      const maxUpdated = getMaxCleanUpdatedAt(items);
+      if (maxUpdated) {
+        try {
+          localStorage.setItem(STORAGE_KEY_CLEAN_CURSOR, maxUpdated);
+        } catch (_) {}
+      }
+
       return items.sort((a, b) => (a.codigo || '').localeCompare(b.codigo || ''));
     } catch (e) {
       return await getAllLocalItems(STORE_CLEAN);
@@ -1493,6 +1513,13 @@ export const catalogService = {
         tx.onerror = () => reject(tx.error);
       });
 
+      const maxUpdated = getMaxCleanUpdatedAt(items);
+      if (maxUpdated) {
+        try {
+          localStorage.setItem(STORAGE_KEY_CLEAN_CURSOR, maxUpdated);
+        } catch (_) {}
+      }
+
       memoryCache = null;
       return items.length;
     } catch (err) {
@@ -1502,6 +1529,9 @@ export const catalogService = {
   },
 
   subscribeCleanCatalog(onUpdate) {
+    cleanSubSubscribersCount += 1;
+    let unsubscribed = false;
+
     if (typeof onUpdate === 'function') {
       cleanCatalogCallbacks.add(onUpdate);
       if (cachedCleanCatalogItems) {
@@ -1511,84 +1541,144 @@ export const catalogService = {
       } else {
         getAllLocalItems(STORE_CLEAN).then((localItems) => {
           if (localItems && localItems.length > 0 && cleanCatalogCallbacks.has(onUpdate)) {
+            cachedCleanCatalogItems = localItems;
             onUpdate(localItems);
           }
         }).catch(() => {});
       }
     }
 
-    if (!globalCleanCatalogUnsub && isFirebaseConfigured && db) {
-      try {
-        globalCleanCatalogUnsub = onSnapshot(
-          collection(db, 'catalogo_limpio'),
-          async (snap) => {
-            const changes = snap.docChanges();
-            if (changes.length > 0 || !cleanKnownMap) {
+    if (!cleanSubActive && !globalCleanCatalogUnsub && isFirebaseConfigured && db) {
+      cleanSubActive = true;
+      (async () => {
+        try {
+          const localItems = cachedCleanCatalogItems || await getAllLocalItems(STORE_CLEAN);
+          if (!cleanSubActive) return;
+
+          if (localItems && localItems.length > 0) {
+            if (!cleanKnownMap) {
               const map = new Map();
-              const allDocs = snap.docs.map(d => {
-                const it = { codigo: d.id, ...d.data() };
-                map.set(String(d.id), String(it.descripcion || '').trim().toUpperCase());
-                return it;
+              localItems.forEach((it) => {
+                if (it && it.codigo) {
+                  map.set(String(it.codigo), String(it.descripcion || '').trim().toUpperCase());
+                }
               });
               cleanKnownMap = map;
-              cachedCleanCatalogItems = allDocs;
             }
+            if (!cachedCleanCatalogItems) {
+              cachedCleanCatalogItems = localItems;
+            }
+          }
 
-            if (changes.length > 0) {
-              const database = await openDB();
-              await new Promise((resolve, reject) => {
-                const tx = database.transaction(STORE_CLEAN, 'readwrite');
-                const store = tx.objectStore(STORE_CLEAN);
+          const storedCursor = localStorage.getItem(STORAGE_KEY_CLEAN_CURSOR) || '';
+          const inferredCursor = storedCursor || getMaxCleanUpdatedAt(localItems);
+          const isIncremental = Boolean(localItems && localItems.length > 0 && inferredCursor);
 
-                changes.forEach(change => {
-                  const docData = change.doc.data();
-                  const item = { codigo: change.doc.id, ...docData };
-                  if (change.type === 'removed') {
-                    store.delete(change.doc.id);
-                    if (memoryCache) {
-                      memoryCache = memoryCache.filter(m => String(m.codigo) !== String(change.doc.id));
-                    }
-                  } else {
-                    store.put(item);
-                    if (memoryCache) {
-                      const idx = memoryCache.findIndex(m => String(m.codigo) === String(item.codigo));
-                      if (idx >= 0) {
-                        memoryCache[idx] = item;
-                      } else {
-                        memoryCache.push(item);
+          const cleanQuery = isIncremental
+            ? query(collection(db, 'catalogo_limpio'), where('updatedAt', '>', inferredCursor))
+            : collection(db, 'catalogo_limpio');
+
+          globalCleanCatalogUnsub = onSnapshot(
+            cleanQuery,
+            async (snap) => {
+              const changes = snap.docChanges();
+              if (changes.length > 0) {
+                const baseMap = new Map();
+                (cachedCleanCatalogItems || []).forEach((it) => {
+                  if (it && it.codigo) baseMap.set(String(it.codigo), it);
+                });
+                const known = await ensureCleanKnownMap();
+
+                const database = await openDB();
+                await new Promise((resolve, reject) => {
+                  const tx = database.transaction(STORE_CLEAN, 'readwrite');
+                  const store = tx.objectStore(STORE_CLEAN);
+
+                  if (!isIncremental && cachedCleanCatalogItems?.length === 0) {
+                    // Carga inicial completa
+                  }
+
+                  changes.forEach(change => {
+                    const docData = change.doc.data();
+                    const item = { codigo: change.doc.id, ...docData };
+                    if (change.type === 'removed') {
+                      if (!isIncremental) {
+                        store.delete(change.doc.id);
+                        baseMap.delete(String(change.doc.id));
+                        known.delete(String(change.doc.id));
+                        if (memoryCache) {
+                          memoryCache = memoryCache.filter(m => String(m.codigo) !== String(change.doc.id));
+                        }
+                      }
+                    } else {
+                      store.put(item);
+                      baseMap.set(String(item.codigo), item);
+                      known.set(String(item.codigo), String(item.descripcion || '').trim().toUpperCase());
+                      if (memoryCache) {
+                        const idx = memoryCache.findIndex(m => String(m.codigo) === String(item.codigo));
+                        if (idx >= 0) {
+                          memoryCache[idx] = item;
+                        } else {
+                          memoryCache.push(item);
+                        }
                       }
                     }
-                  }
+                  });
+
+                  tx.oncomplete = () => resolve();
+                  tx.onerror = () => reject(tx.error);
                 });
 
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-              });
-            }
+                const mergedList = Array.from(baseMap.values());
+                cachedCleanCatalogItems = mergedList;
 
-            const items = cachedCleanCatalogItems || snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
-            cleanCatalogCallbacks.forEach(cb => {
-              try {
-                cb(items);
-              } catch (_) {}
-            });
-          },
-          (err) => {
-            console.warn('Fallback suscripción catalogo_limpio:', err);
-          }
-        );
-      } catch (e) {
-        console.warn('Error suscribiendo a catalogo_limpio en Firebase:', e);
-      }
+                const latestCursor = getMaxCleanUpdatedAt(mergedList) || new Date().toISOString();
+                try {
+                  localStorage.setItem(STORAGE_KEY_CLEAN_CURSOR, latestCursor);
+                } catch (_) {}
+
+                cleanCatalogCallbacks.forEach(cb => {
+                  try {
+                    cb(mergedList);
+                  } catch (_) {}
+                });
+              } else if (!isIncremental && snap.docs.length > 0 && !cachedCleanCatalogItems?.length) {
+                const allDocs = snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
+                cachedCleanCatalogItems = allDocs;
+                const latestCursor = getMaxCleanUpdatedAt(allDocs) || new Date().toISOString();
+                try {
+                  localStorage.setItem(STORAGE_KEY_CLEAN_CURSOR, latestCursor);
+                } catch (_) {}
+                cleanCatalogCallbacks.forEach(cb => {
+                  try {
+                    cb(allDocs);
+                  } catch (_) {}
+                });
+              }
+            },
+            (err) => {
+              console.warn('Fallback suscripción catalogo_limpio:', err);
+            }
+          );
+        } catch (e) {
+          console.warn('Error suscribiendo a catalogo_limpio en Firebase:', e);
+        }
+      })();
     }
 
     return () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
+      cleanSubSubscribersCount = Math.max(0, cleanSubSubscribersCount - 1);
       if (typeof onUpdate === 'function') {
         cleanCatalogCallbacks.delete(onUpdate);
       }
-      if (cleanCatalogCallbacks.size === 0 && typeof globalCleanCatalogUnsub === 'function') {
-        globalCleanCatalogUnsub();
-        globalCleanCatalogUnsub = null;
+      if (cleanSubSubscribersCount === 0) {
+        cleanSubActive = false;
+        if (typeof globalCleanCatalogUnsub === 'function') {
+          globalCleanCatalogUnsub();
+          globalCleanCatalogUnsub = null;
+        }
       }
     };
   },

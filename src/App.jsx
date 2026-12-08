@@ -11,6 +11,7 @@ import { SolicitarModule } from './modules/solicitar';
 import { DespacharModule } from './modules/despachar';
 import { RecibirModule } from './modules/recibir';
 import { MaterialModule, materialService } from './modules/material';
+import { ActivosModule, activosService } from './modules/activos';
 import {
   AppleNavbar,
   AppSidebar,
@@ -334,6 +335,11 @@ export default function App() {
           materialService.refreshAll(),
           organizationService.refreshSedesAndAreas()
         ]);
+      } else if (screen === 'activos') {
+        await Promise.all([
+          activosService.refreshAll(currentUserRef.current),
+          organizationService.refreshSedesAndAreas()
+        ]);
       } else if (screen === 'dashboard') {
         await Promise.all([
           transferService.refreshSolicitudes(),
@@ -356,6 +362,7 @@ export default function App() {
   const handleRefreshDespachar = useCallback(() => performScreenRefresh('despachar', true), [performScreenRefresh]);
   const handleRefreshRecibir = useCallback(() => performScreenRefresh('recibir', true), [performScreenRefresh]);
   const handleRefreshMaterial = useCallback(() => performScreenRefresh('material', true), [performScreenRefresh]);
+  const handleRefreshActivos = useCallback(() => performScreenRefresh('activos', true), [performScreenRefresh]);
   const handleRefreshAdmin = useCallback(() => performScreenRefresh('admin', true), [performScreenRefresh]);
   const handleRefreshDashboard = useCallback(() => performScreenRefresh('dashboard', true), [performScreenRefresh]);
   useEffect(() => {
@@ -368,7 +375,8 @@ export default function App() {
     };
 
     const handleOnline = () => {
-      transferService.syncOfflineOrders().catch(() => {});
+      transferService.syncOfflineOrders({ force: true }).catch(() => {});
+      activosService.syncOfflineOperations({ force: true }).catch(() => {});
     };
 
     window.addEventListener('focus', handleFocusOrVisible);
@@ -476,7 +484,7 @@ export default function App() {
         const storedScreen = localStorage.getItem('currentScreen');
         let targetScreen = 'dashboard';
 
-        if (pushScreen && ['solicitar', 'despachar', 'recibir', 'material', 'admin'].includes(pushScreen)) {
+        if (pushScreen && ['solicitar', 'despachar', 'recibir', 'material', 'activos', 'admin'].includes(pushScreen)) {
           targetScreen = pushScreen;
           window.history.replaceState({}, '', '/');
         } else if (storedScreen) {
@@ -485,6 +493,7 @@ export default function App() {
           if (savedUser.roles[0] === 'solicitar') targetScreen = 'solicitar';
           else if (savedUser.roles[0] === 'despachar') targetScreen = 'despachar';
           else if (savedUser.roles[0] === 'material') targetScreen = 'material';
+          else if (savedUser.roles[0] === 'activos') targetScreen = 'activos';
           else if (savedUser.roles[0] === 'admin') targetScreen = 'admin';
         }
 
@@ -500,6 +509,8 @@ export default function App() {
         }
 
         performScreenRefresh(targetScreen);
+        transferService.syncOfflineOrders({ force: true }).catch(() => {});
+        activosService.syncOfflineOperations({ force: true }).catch(() => {});
 
         runCatalogAutoSync();
       } else if (savedUser && !auth.currentUser) {
@@ -541,6 +552,7 @@ export default function App() {
         if (user.roles[0] === 'solicitar') targetScreen = 'solicitar';
         else if (user.roles[0] === 'despachar') targetScreen = 'despachar';
         else if (user.roles[0] === 'material') targetScreen = 'material';
+        else if (user.roles[0] === 'activos') targetScreen = 'activos';
         else if (user.roles[0] === 'admin') targetScreen = 'admin';
       }
       setCurrentScreen(targetScreen);
@@ -548,6 +560,8 @@ export default function App() {
       window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
     }, { direction: 'login' });
 
+    transferService.syncOfflineOrders({ force: true }).catch(() => {});
+    activosService.syncOfflineOperations({ force: true }).catch(() => {});
     runCatalogAutoSync();
   };
 
@@ -761,6 +775,13 @@ export default function App() {
               currentUser={currentUser}
               onBack={() => navigateTo('dashboard')}
               onRefresh={handleRefreshMaterial}
+            />
+          )}
+          {currentScreen === 'activos' && (
+            <ActivosModule
+              currentUser={currentUser}
+              onBack={() => navigateTo('dashboard')}
+              onRefresh={handleRefreshActivos}
             />
           )}
           {currentScreen === 'admin' && (

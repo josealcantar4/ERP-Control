@@ -141,7 +141,7 @@ export const userService = {
             nombre: 'Administrador General',
             sede: 'Matriz Centro',
             area: 'Dirección General',
-            roles: ['solicitar', 'despachar', 'material', 'admin', 'catalogo'],
+            roles: ['solicitar', 'despachar', 'material', 'activos', 'admin', 'catalogo'],
             excluirDestinatario: true,
             mustChangePassword: true,
             createdAt: new Date().toISOString()

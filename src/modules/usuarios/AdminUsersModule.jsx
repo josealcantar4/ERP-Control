@@ -148,6 +148,7 @@ export function AdminUsersModule({ currentUser, onBack, onRefresh }) {
     if (isRootAdmin) {
       if (!userRoles.includes('admin')) userRoles = [...userRoles, 'admin'];
       if (!userRoles.includes('catalogo')) userRoles = [...userRoles, 'catalogo'];
+      if (!userRoles.includes('activos')) userRoles = [...userRoles, 'activos'];
     }
 
     const currentAreaObj = resolveAreaObj(user.areaId || user.area, areasList);
@@ -746,6 +747,7 @@ export function AdminUsersModule({ currentUser, onBack, onRefresh }) {
                         {user.roles?.includes('solicitar') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200">Solicitar</span>}
                         {user.roles?.includes('despachar') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">Despachar</span>}
                         {user.roles?.includes('material') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">Material</span>}
+                        {user.roles?.includes('activos') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-300">Activos</span>}
                         {(user.roles?.includes('admin') || user.username?.toLowerCase() === 'administrador') && (
                           <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200 flex items-center gap-1">
                             <Users className="w-3 h-3" />
@@ -1300,13 +1302,23 @@ function AdminUserModal({
                 </div>
               </div>
 
-              <div onClick={() => toggleRole('catalogo')} className={`p-3 rounded-2xl border flex items-center justify-between cursor-pointer transition-all ${userForm.roles.includes('catalogo') ? 'bg-sky-50/70 border-sky-400 text-sky-900 shadow-sm dark:bg-sky-950/40 dark:border-sky-500/50 dark:text-sky-200' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 dark:bg-slate-800/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700/60'} sm:col-span-2`}>
+              <div onClick={() => toggleRole('catalogo')} className={`p-3 rounded-2xl border flex items-center justify-between cursor-pointer transition-all ${userForm.roles.includes('catalogo') ? 'bg-sky-50/70 border-sky-400 text-sky-900 shadow-sm dark:bg-sky-950/40 dark:border-sky-500/50 dark:text-sky-200' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 dark:bg-slate-800/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700/60'}`}>
                 <div>
                   <span className="font-semibold text-xs block">Sincronizar Catálogo Central</span>
                   <span className="text-[10px] text-slate-400 block mt-0.5">Sincronización y consulta del catálogo base de medicamentos</span>
                 </div>
                 <div className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ml-2 ${userForm.roles.includes('catalogo') ? 'bg-sky-600 text-white' : 'border border-slate-300 dark:border-slate-600'}`}>
                   {userForm.roles.includes('catalogo') && <Check className="w-3 h-3 stroke-[3]" />}
+                </div>
+              </div>
+
+              <div onClick={() => toggleRole('activos')} className={`p-3 rounded-2xl border flex items-center justify-between cursor-pointer transition-all ${userForm.roles.includes('activos') ? 'bg-slate-100 border-slate-400 text-slate-900 shadow-sm dark:bg-slate-800 dark:border-slate-500 dark:text-slate-100' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 dark:bg-slate-800/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700/60'}`}>
+                <div>
+                  <span className="font-semibold text-xs block">Inventario de Activos</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">Bienes muebles, etiquetas y bajas</span>
+                </div>
+                <div className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ml-2 ${userForm.roles.includes('activos') ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900' : 'border border-slate-300 dark:border-slate-600'}`}>
+                  {userForm.roles.includes('activos') && <Check className="w-3 h-3 stroke-[3]" />}
                 </div>
               </div>
             </div>

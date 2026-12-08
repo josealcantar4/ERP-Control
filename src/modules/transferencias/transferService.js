@@ -2,7 +2,7 @@
  * Servicio central de transferencias que gestiona creación, actualización de estados, discrepancias, alertas y sincronización con Firestore.
  */
 
-import { db, isFirebaseConfigured } from '../../config/firebase';
+import { db, auth, isFirebaseConfigured } from '../../config/firebase';
 import {
   collection, doc, setDoc, getDoc, deleteDoc, onSnapshot, query, orderBy, getDocs, limit, where
 } from 'firebase/firestore';
@@ -69,6 +69,8 @@ function isOrderSyncedWithRemote(localItem, remoteItem) {
     if (Boolean(l.atendido) !== Boolean(r.atendido)) return false;
     if (Boolean(l.despachado) !== Boolean(r.despachado)) return false;
     if (Boolean(l.recibido) !== Boolean(r.recibido)) return false;
+    if ((l.motivoAjusteDespacho || '') !== (r.motivoAjusteDespacho || '')) return false;
+    if ((l.motivo || '') !== (r.motivo || '')) return false;
     if ((l.observacionRecepcion || '') !== (r.observacionRecepcion || '')) return false;
   }
   return true;
@@ -80,7 +82,8 @@ function isWriteInFlight(solicitudId, maxAgeMs = IN_FLIGHT_WRITE_TIMEOUT_MS, for
   if (!entry) return false;
 
   if (!entry.settled) {
-    if (Date.now() - (entry.startedAt || 0) > maxAgeMs) {
+    const staleMs = force ? Math.min(maxAgeMs, 4000) : maxAgeMs;
+    if (Date.now() - (entry.startedAt || 0) > staleMs) {
       inFlightWrites.delete(solicitudId);
       return false;
     }
@@ -269,6 +272,11 @@ function queueFirestoreWrite(solicitudId, payload, options = {}) {
   cancelDraftFirestoreWrite(solicitudId);
   cancelPocaFirestoreWrite(solicitudId);
 
+  if (!auth?.currentUser) {
+    markSolicitudPendingSync(solicitudId, Date.now());
+    return;
+  }
+
   try {
     const sanitized = cleanForFirestore(payload);
     const sig = computePayloadSignature(sanitized);
@@ -305,7 +313,10 @@ function queueFirestoreWrite(solicitudId, payload, options = {}) {
       })
       .catch((err) => {
         const current = inFlightWrites.get(solicitudId);
-        if (err?.code === 'permission-denied' || err?.code === 'invalid-argument') {
+        const isPermanentError =
+          err?.code === 'invalid-argument' ||
+          (err?.code === 'permission-denied' && Boolean(auth?.currentUser));
+        if (isPermanentError) {
           if (current && current.ts === writeTs) {
             inFlightWrites.delete(solicitudId);
           }
@@ -1488,6 +1499,7 @@ const ACTIVE_ESTADOS_SET = new Set(ACTIVE_ESTADOS);
 function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
   const deletedIds = getDeletedSolicitudesIds();
   const remoteMap = new Map();
+  const validItems = [];
   const emptyDraftIds = [];
 
   docsIterable.forEach((d) => {
@@ -1546,8 +1558,8 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
       if (!isFromCache && !docHasPending && isFirebaseConfigured && !isWriteInFlight(id)) {
         queueFirestoreWrite(id, merged);
       }
-    } else if (localWeight === remoteWeight && pendingSyncMap.has(id)) {
-      if (!isFromCache && !docHasPending && isOrderSyncedWithRemote(localItem, remoteItem)) {
+    } else if (localWeight === remoteWeight && (pendingSyncMap.has(id) || pendingPocaTimers.has(id))) {
+      if (!isFromCache && !docHasPending && !pendingPocaTimers.has(id) && isOrderSyncedWithRemote(localItem, remoteItem)) {
         inFlightWrites.delete(id);
         clearSolicitudPendingSync(id, Infinity);
         validItems.push(remoteItem);
@@ -1558,7 +1570,7 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
           ...(Array.isArray(localItem.items) ? { items: localItem.items } : {})
         };
         validItems.push(mergedPending);
-        if (!isFromCache && !docHasPending && isFirebaseConfigured && !isWriteInFlight(id)) {
+        if (!isFromCache && !docHasPending && !pendingPocaTimers.has(id) && isFirebaseConfigured && !isWriteInFlight(id)) {
           queueFirestoreWrite(id, mergedPending);
         }
       }
@@ -1578,12 +1590,17 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
           recibido: lItem.recibido !== undefined ? (lItem.recibido || rItem.recibido) : rItem.recibido,
           cantidadRecibida: lItem.cantidadRecibida !== undefined ? lItem.cantidadRecibida : rItem.cantidadRecibida,
           cantidadDespachada: lItem.cantidadDespachada !== undefined ? lItem.cantidadDespachada : rItem.cantidadDespachada,
+          motivoAjusteDespacho: lItem.motivoAjusteDespacho !== undefined ? lItem.motivoAjusteDespacho : rItem.motivoAjusteDespacho,
+          motivo: lItem.motivo !== undefined ? lItem.motivo : rItem.motivo,
           observacionRecepcion: lItem.observacionRecepcion !== undefined ? lItem.observacionRecepcion : rItem.observacionRecepcion
         };
       });
 
       const merged = {
         ...remoteItem,
+        folio: localItem.folio || remoteItem.folio,
+        observacionesDespacho: localItem.observacionesDespacho !== undefined ? (localItem.observacionesDespacho || remoteItem.observacionesDespacho) : remoteItem.observacionesDespacho,
+        pocaExistencia: Array.isArray(localItem.pocaExistencia) && localItem.pocaExistencia.length > 0 ? localItem.pocaExistencia : remoteItem.pocaExistencia,
         solicitada: localItem.solicitada !== undefined ? (localItem.solicitada || remoteItem.solicitada) : remoteItem.solicitada,
         solicitado: localItem.solicitado !== undefined ? (localItem.solicitado || remoteItem.solicitado) : remoteItem.solicitado,
         atendida: localItem.atendida !== undefined ? (localItem.atendida || remoteItem.atendida) : remoteItem.atendida,
@@ -1597,6 +1614,16 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
         recepcionProgreso: keepLocalRecepcion ? localItem.recepcionProgreso : (remoteItem.recepcionProgreso || localItem.recepcionProgreso)
       };
       validItems.push(merged);
+    } else if (
+      pendingSyncMap.has(id) &&
+      localItem.estado === 'recibida_incompleta' &&
+      remoteItem.estado === 'faltantes_despachados' &&
+      localItem.reReenvioRequerido
+    ) {
+      validItems.push(localItem);
+      if (!isFromCache && !docHasPending && isFirebaseConfigured && !isWriteInFlight(id)) {
+        queueFirestoreWrite(id, localItem);
+      }
     } else {
       if (pendingSyncMap.has(id)) {
         inFlightWrites.delete(id);
@@ -1850,8 +1877,15 @@ export const transferService = {
     cachedActiveUser = null;
     knownDocStates.clear();
     remoteHasPendingMap.clear();
+    inFlightWrites.clear();
     pendingDraftTimers.forEach((timerId) => clearTimeout(timerId));
     pendingDraftTimers.clear();
+    pendingPocaTimers.forEach((timerId) => clearTimeout(timerId));
+    pendingPocaTimers.clear();
+    if (pendingSyncRetryTimer) {
+      clearInterval(pendingSyncRetryTimer);
+      pendingSyncRetryTimer = null;
+    }
   },
 
   async deleteEmptyDraft(solicitudId) {
@@ -2490,7 +2524,7 @@ export const transferService = {
       catalogService.saveBatchToCleanCatalog(docData.items).catch(() => {});
     }
 
-    scheduleDraftFirestoreWrite(docData.id, docData);
+    queueFirestoreWrite(docData.id, docData);
 
     return docData;
   },
@@ -2640,6 +2674,7 @@ export const transferService = {
       cancelPocaFirestoreWrite(solicitudId);
       queueFirestoreWrite(solicitudId, updatedOrder);
     } else {
+      markSolicitudPendingSync(solicitudId, Date.now());
       schedulePocaFirestoreWrite(solicitudId);
     }
     return true;
@@ -3258,7 +3293,7 @@ export const transferService = {
   },
 
   async syncOfflineOrders(options = {}) {
-    if (!isFirebaseConfigured) return;
+    if (!isFirebaseConfigured || !auth?.currentUser) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const force = Boolean(options?.force);
     try {
@@ -3284,7 +3319,10 @@ export const transferService = {
         if (pendingDraftTimers.has(id)) {
           return;
         }
-        if (remoteHasPendingMap.get(id) === true) {
+        if (!force && pendingPocaTimers.has(id)) {
+          return;
+        }
+        if (!force && remoteHasPendingMap.get(id) === true) {
           return;
         }
         if (!isWriteInFlight(id, IN_FLIGHT_WRITE_TIMEOUT_MS, force)) {

@@ -51,6 +51,18 @@ service cloud.firestore {
       allow read, write: if isAuthenticated();
     }
 
+    match /activos_bienes/{document} {
+      allow read, write: if isAuthenticated();
+    }
+
+    match /activos_etiquetas/{document} {
+      allow read, write: if isAuthenticated();
+    }
+
+    match /activos_subareas/{document} {
+      allow read, write: if isAuthenticated();
+    }
+
     match /fcm_tokens/{tokenId} {
       allow read, write: if isAuthenticated();
     }

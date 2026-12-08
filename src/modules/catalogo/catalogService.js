@@ -42,11 +42,50 @@ const STORAGE_KEY_LAST_FINGERPRINT = 'erp_catalog_last_fingerprint';
 const STORAGE_KEY_EXCEL_ROWS = 'erp_catalog_excel_rows';
 const STORAGE_KEY_DUPLICATES = 'erp_catalog_duplicates_count';
 const STORAGE_KEY_CODE_VERSION = 'erp_catalog_code_version';
-const CURRENT_CODE_VERSION = 'v5_cors_safe_fingerprint';
+const CURRENT_CODE_VERSION = 'v6_active_only_col_o';
 const STORAGE_KEY_RELATED = 'erp_catalog_related_codes';
 const STORAGE_KEY_CLEAN_CURSOR = 'erp_clean_catalog_last_updated_at';
+const STORAGE_KEY_INACTIVE_CODES = 'erp_catalog_inactive_codes';
 
 let memoryCache = null;
+let cachedInactiveCodesSet = null;
+
+function getInactiveCodesSet() {
+  if (cachedInactiveCodesSet instanceof Set) {
+    return cachedInactiveCodesSet;
+  }
+  const set = new Set();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_INACTIVE_CODES);
+    if (raw) {
+      raw.split('|').forEach((code) => {
+        if (code) set.add(code);
+      });
+    }
+  } catch (_) {}
+  cachedInactiveCodesSet = set;
+  return set;
+}
+
+function saveInactiveCodesSet(codes = []) {
+  const nextSet = new Set(codes.filter(Boolean).map(c => String(c)));
+  cachedInactiveCodesSet = nextSet;
+  try {
+    if (nextSet.size === 0) {
+      localStorage.removeItem(STORAGE_KEY_INACTIVE_CODES);
+    } else {
+      localStorage.setItem(STORAGE_KEY_INACTIVE_CODES, Array.from(nextSet).join('|'));
+    }
+  } catch (e) {
+    console.warn('Error guardando lista local de códigos inactivos:', e);
+  }
+}
+
+function filterActiveCleanItems(items = []) {
+  const inactiveSet = getInactiveCodesSet();
+  if (inactiveSet.size === 0) return items;
+  return items.filter(it => it && !inactiveSet.has(String(it.codigo || '')));
+}
 let relatedMemoryCache = null;
 let cleanKnownMap = null;
 let cleanKnownMapPromise = null;
@@ -621,10 +660,24 @@ export const catalogService = {
 
     const validItems = [];
     const seenCodes = new Set();
+    const inactiveCodesSet = new Set();
     let duplicateCount = 0;
 
     const startRow = (rawRows[0] && typeof rawRows[0][0] === 'string' && /c[oó]digo/i.test(rawRows[0][0])) ? 1 : 0;
     const totalExcelDataRows = Math.max(0, rawRows.length - startRow);
+
+    let activoColIdx = -1;
+    if (startRow === 1 && Array.isArray(rawRows[0])) {
+      activoColIdx = rawRows[0].findIndex(h => typeof h === 'string' && /^activo$/i.test(h.trim()));
+    }
+    if (activoColIdx === -1) {
+      const hasColOStatus = rawRows
+        .slice(startRow, startRow + 100)
+        .some(r => Array.isArray(r) && r.length > 14 && /^[AI]$/i.test(String(r[14] ?? '').trim()));
+      if (hasColOStatus) {
+        activoColIdx = 14;
+      }
+    }
 
     for (let i = startRow; i < rawRows.length; i++) {
       const row = rawRows[i];
@@ -655,6 +708,16 @@ export const catalogService = {
 
       const cleanDesc = String(rawDesc).trim().toUpperCase();
 
+      if (activoColIdx >= 0) {
+        const statusVal = String(row[activoColIdx] ?? '').trim().toUpperCase();
+        if (statusVal !== 'A') {
+          if (statusVal === 'I') {
+            inactiveCodesSet.add(cleanCode);
+          }
+          continue;
+        }
+      }
+
       if (cleanCode && cleanDesc) {
         if (seenCodes.has(cleanCode)) {
           duplicateCount++;
@@ -668,6 +731,15 @@ export const catalogService = {
       }
     }
 
+    saveInactiveCodesSet(Array.from(inactiveCodesSet).filter(c => !seenCodes.has(c)));
+    if (cachedCleanCatalogItems && cleanCatalogCallbacks.size > 0) {
+      const visibleClean = filterActiveCleanItems(cachedCleanCatalogItems);
+      cleanCatalogCallbacks.forEach(cb => {
+        try {
+          cb(visibleClean);
+        } catch (_) {}
+      });
+    }
     await clearAndSaveBaseCatalog(validItems, onProgress);
 
     const finalSize = String(arrayBuffer.byteLength);
@@ -718,6 +790,9 @@ export const catalogService = {
     const cleanBarcode = normalizeBarcode(rawBarcode);
     if (!cleanBarcode) return null;
 
+    const inactiveSet = getInactiveCodesSet();
+    if (inactiveSet.has(cleanBarcode)) return null;
+
     // 1. Catálogo limpio local
     const localLimpio = await getLocalItem(STORE_CLEAN, cleanBarcode);
     if (localLimpio) {
@@ -733,6 +808,7 @@ export const catalogService = {
     // 3. Códigos relacionados locales
     const related = await this.getRelatedCode(cleanBarcode);
     if (related && related.codigoMaestro) {
+      if (inactiveSet.has(String(related.codigoMaestro))) return null;
       let master = null;
       try {
         const masterClean = await getLocalItem(STORE_CLEAN, related.codigoMaestro);
@@ -1444,7 +1520,7 @@ export const catalogService = {
       try {
         const localItems = cachedCleanCatalogItems || await getAllLocalItems(STORE_CLEAN);
         if (localItems && localItems.length > 0) {
-          return [...localItems].sort((a, b) => (a.codigo || '').localeCompare(b.codigo || ''));
+          return filterActiveCleanItems([...localItems]).sort((a, b) => (a.codigo || '').localeCompare(b.codigo || ''));
         }
       } catch (_) {}
     }
@@ -1481,9 +1557,10 @@ export const catalogService = {
         } catch (_) {}
       }
 
-      return items.sort((a, b) => (a.codigo || '').localeCompare(b.codigo || ''));
+      return filterActiveCleanItems(items).sort((a, b) => (a.codigo || '').localeCompare(b.codigo || ''));
     } catch (e) {
-      return await getAllLocalItems(STORE_CLEAN);
+      const fallback = await getAllLocalItems(STORE_CLEAN);
+      return filterActiveCleanItems(fallback);
     }
   },
 
@@ -1536,13 +1613,13 @@ export const catalogService = {
       cleanCatalogCallbacks.add(onUpdate);
       if (cachedCleanCatalogItems) {
         try {
-          onUpdate(cachedCleanCatalogItems);
+          onUpdate(filterActiveCleanItems(cachedCleanCatalogItems));
         } catch (_) {}
       } else {
         getAllLocalItems(STORE_CLEAN).then((localItems) => {
           if (localItems && localItems.length > 0 && cleanCatalogCallbacks.has(onUpdate)) {
             cachedCleanCatalogItems = localItems;
-            onUpdate(localItems);
+            onUpdate(filterActiveCleanItems(localItems));
           }
         }).catch(() => {});
       }
@@ -1637,9 +1714,10 @@ export const catalogService = {
                   localStorage.setItem(STORAGE_KEY_CLEAN_CURSOR, latestCursor);
                 } catch (_) {}
 
+                const visibleMerged = filterActiveCleanItems(mergedList);
                 cleanCatalogCallbacks.forEach(cb => {
                   try {
-                    cb(mergedList);
+                    cb(visibleMerged);
                   } catch (_) {}
                 });
               } else if (!isIncremental && snap.docs.length > 0 && !cachedCleanCatalogItems?.length) {
@@ -1649,9 +1727,10 @@ export const catalogService = {
                 try {
                   localStorage.setItem(STORAGE_KEY_CLEAN_CURSOR, latestCursor);
                 } catch (_) {}
+                const visibleDocs = filterActiveCleanItems(allDocs);
                 cleanCatalogCallbacks.forEach(cb => {
                   try {
-                    cb(allDocs);
+                    cb(visibleDocs);
                   } catch (_) {}
                 });
               }
@@ -1694,9 +1773,14 @@ export const catalogService = {
 
       if (!isNumeric && q.length < 2) return [];
 
+      const inactiveSet = getInactiveCodesSet();
+
       let exactMatch = null;
       if (cleanSearchCode) {
         exactMatch = await this.findByBarcode(cleanSearchCode);
+        if (exactMatch && inactiveSet.has(String(exactMatch.codigo || ''))) {
+          exactMatch = null;
+        }
       }
 
       if (!memoryCache) {
@@ -1722,6 +1806,7 @@ export const catalogService = {
       const searchCod = cleanSearchCode.toLowerCase();
 
       let results = memoryCache.filter(med => {
+        if (!med || inactiveSet.has(String(med.codigo || ''))) return false;
         const desc = med.descripcion ? String(med.descripcion).toLowerCase() : '';
         const cod = med.codigo ? String(med.codigo).toLowerCase() : '';
 
@@ -1748,6 +1833,9 @@ export const catalogService = {
 
             if (matchCode || matchDesc) {
               const masterCode = String(rel.codigoMaestro || '');
+              if (inactiveSet.has(masterCode) || inactiveSet.has(String(rel.codigo || ''))) {
+                continue;
+              }
               if (!results.some(r => String(r.codigo) === masterCode) && (!exactMatch || String(exactMatch.codigo) !== masterCode)) {
                 const master = memoryCache.find(m => String(m.codigo) === masterCode);
                 results.push({

@@ -314,12 +314,17 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
           } else if (refreshed.estado === 'enviada' || refreshed.estado === 'en_despacho') {
             setSelectedSolicitud(prev => {
               if (!prev || prev.id !== refreshed.id) return refreshed;
+              const hasPending = Boolean(folioDebounceRef.current || transferService.isPendingSync(refreshed.id));
+              const baseItems =
+                hasPending && (prev.items?.length || 0) > (refreshed.items?.length || 0)
+                  ? prev.items
+                  : (refreshed.items || []);
               return {
                 ...refreshed,
-                folio: prev.folio || refreshed.folio,
+                folio: hasPending && prev.folio !== undefined ? prev.folio : (prev.folio || refreshed.folio),
                 observacionesDespacho: prev.observacionesDespacho !== undefined ? prev.observacionesDespacho : refreshed.observacionesDespacho,
                 pocaExistencia: prev.pocaExistencia !== undefined ? prev.pocaExistencia : refreshed.pocaExistencia,
-                items: (refreshed.items || []).map((it, idx) => {
+                items: baseItems.map((it, idx) => {
                   const localIt = prev.items?.[idx];
                   if (!localIt) return it;
                   if (it.codigo && localIt.codigo && String(it.codigo) !== String(localIt.codigo)) {

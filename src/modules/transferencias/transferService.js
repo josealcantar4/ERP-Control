@@ -253,12 +253,13 @@ function scheduleDraftFirestoreWrite(solicitudId, payload) {
   if (!isFirebaseConfigured || !solicitudId || !payload) return;
   cancelDraftFirestoreWrite(solicitudId);
   const timerId = setTimeout(() => {
-    pendingDraftTimers.delete(solicitudId);
     const localLatest = getLocalSolicitudes().find(s => s.id === solicitudId);
     if (localLatest && localLatest.estado && localLatest.estado !== 'borrador') {
+      pendingDraftTimers.delete(solicitudId);
       return;
     }
     queueFirestoreWrite(solicitudId, localLatest || payload);
+    pendingDraftTimers.delete(solicitudId);
   }, DRAFT_CLOUD_DEBOUNCE_MS);
   pendingDraftTimers.set(solicitudId, timerId);
 }
@@ -487,6 +488,29 @@ const STATUS_WEIGHT = {
   'recibida': 7,
   'cerrada_con_faltantes': 8
 };
+
+export function resolveSafeRequestedQty(value, fallback = 1, allowZero = false) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  if (allowZero && parsed === 0) return 0;
+  return parsed > 0 ? parsed : fallback;
+}
+
+function normalizeItemsOnDispatchStart(order, itemsList) {
+  if (!order || order.estado !== 'enviada' || isDirectDispatch(order)) {
+    return itemsList;
+  }
+  return (itemsList || []).map((it) => {
+    if (!it || it.esExtra) return it;
+    const safeQty = resolveSafeRequestedQty(it.cantidadSolicitada, resolveSafeRequestedQty(it.cantidad, 1, false), false);
+    return {
+      ...it,
+      cantidadSolicitada: safeQty,
+      cantidadDespachada: safeQty
+    };
+  });
+}
 
 function cleanForFirestore(data) {
   if (data === undefined || data === null) return null;
@@ -1558,8 +1582,8 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
       if (!isFromCache && !docHasPending && isFirebaseConfigured && !isWriteInFlight(id)) {
         queueFirestoreWrite(id, merged);
       }
-    } else if (localWeight === remoteWeight && (pendingSyncMap.has(id) || pendingPocaTimers.has(id))) {
-      if (!isFromCache && !docHasPending && !pendingPocaTimers.has(id) && isOrderSyncedWithRemote(localItem, remoteItem)) {
+    } else if (localWeight === remoteWeight && (pendingSyncMap.has(id) || pendingPocaTimers.has(id) || pendingDraftTimers.has(id))) {
+      if (!isFromCache && !docHasPending && !pendingPocaTimers.has(id) && !pendingDraftTimers.has(id) && isOrderSyncedWithRemote(localItem, remoteItem)) {
         inFlightWrites.delete(id);
         clearSolicitudPendingSync(id, Infinity);
         validItems.push(remoteItem);
@@ -1570,7 +1594,7 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
           ...(Array.isArray(localItem.items) ? { items: localItem.items } : {})
         };
         validItems.push(mergedPending);
-        if (!isFromCache && !docHasPending && !pendingPocaTimers.has(id) && isFirebaseConfigured && !isWriteInFlight(id)) {
+        if (!isFromCache && !docHasPending && !pendingPocaTimers.has(id) && !pendingDraftTimers.has(id) && isFirebaseConfigured && !isWriteInFlight(id)) {
           queueFirestoreWrite(id, mergedPending);
         }
       }
@@ -1579,9 +1603,42 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
       const remoteRecTime = new Date(remoteItem?.recepcionProgreso?.updatedAt || 0).getTime();
       const keepLocalRecepcion = Boolean(localItem?.recepcionProgreso) && localRecTime >= remoteRecTime;
 
-      const mergedItems = (remoteItem.items || localItem.items || []).map((rItem, idx) => {
-        const lItem = localItem.items?.[idx];
+      const isSameDraftPhase = remoteItem.estado === 'borrador' && localItem.estado === 'borrador' && !isDirectDispatch(remoteItem);
+      const localItemsArr = Array.isArray(localItem.items) ? localItem.items : [];
+      const usedLocalIndexes = new Set();
+
+      const findMatchingLocalItem = (rItem, idx) => {
+        const rCode = String(rItem?.codigo || '').trim();
+        const rExtra = Boolean(rItem?.esExtra);
+        const atSameIdx = localItemsArr[idx];
+        if (
+          atSameIdx &&
+          !usedLocalIndexes.has(idx) &&
+          String(atSameIdx.codigo || '').trim() === rCode &&
+          Boolean(atSameIdx.esExtra) === rExtra
+        ) {
+          usedLocalIndexes.add(idx);
+          return atSameIdx;
+        }
+        if (!rCode) return null;
+        const matchedIdx = localItemsArr.findIndex((candidate, cIdx) =>
+          !usedLocalIndexes.has(cIdx) &&
+          String(candidate?.codigo || '').trim() === rCode &&
+          Boolean(candidate?.esExtra) === rExtra
+        );
+        if (matchedIdx >= 0) {
+          usedLocalIndexes.add(matchedIdx);
+          return localItemsArr[matchedIdx];
+        }
+        return null;
+      };
+
+      const mergedItems = (remoteItem.items || localItemsArr).map((rItem, idx) => {
+        const lItem = findMatchingLocalItem(rItem, idx);
         if (!lItem) return rItem;
+        const safeDraftQty = isSameDraftPhase
+          ? resolveSafeRequestedQty(rItem.cantidadSolicitada, resolveSafeRequestedQty(rItem.cantidadDespachada, 1))
+          : undefined;
         return {
           ...rItem,
           solicitado: lItem.solicitado !== undefined ? (lItem.solicitado || rItem.solicitado) : rItem.solicitado,
@@ -1589,7 +1646,9 @@ function reconcileRemoteSolicitudes(docsIterable, isFromCache, purgeFn) {
           despachado: lItem.despachado !== undefined ? (lItem.despachado || rItem.despachado) : rItem.despachado,
           recibido: lItem.recibido !== undefined ? (lItem.recibido || rItem.recibido) : rItem.recibido,
           cantidadRecibida: lItem.cantidadRecibida !== undefined ? lItem.cantidadRecibida : rItem.cantidadRecibida,
-          cantidadDespachada: lItem.cantidadDespachada !== undefined ? lItem.cantidadDespachada : rItem.cantidadDespachada,
+          cantidadDespachada: isSameDraftPhase
+            ? safeDraftQty
+            : (lItem.cantidadDespachada !== undefined ? lItem.cantidadDespachada : rItem.cantidadDespachada),
           motivoAjusteDespacho: lItem.motivoAjusteDespacho !== undefined ? lItem.motivoAjusteDespacho : rItem.motivoAjusteDespacho,
           motivo: lItem.motivo !== undefined ? lItem.motivo : rItem.motivo,
           observacionRecepcion: lItem.observacionRecepcion !== undefined ? lItem.observacionRecepcion : rItem.observacionRecepcion
@@ -2088,10 +2147,13 @@ export const transferService = {
     const solicitudId = solicitud.id || ('sol-' + Date.now());
     const now = new Date().toISOString();
 
+    cancelDraftFirestoreWrite(solicitudId);
+
     if (solicitudId) {
       unmarkSolicitudAsDeleted(solicitudId);
     }
 
+    const isDirect = isDirectDispatch(solicitud);
     const docData = {
       ...solicitud,
       id: solicitudId,
@@ -2137,13 +2199,27 @@ export const transferService = {
       notas: solicitud.notas || solicitud.observaciones || '',
       fecha: solicitud.fecha || now,
       fechaEnvio: now,
-      items: (solicitud.items || []).map(item => ({
-        ...item,
-        solicitado: true,
-        despachado: false,
-        atendido: false,
-        recibido: false
-      }))
+      items: (solicitud.items || []).map(item => {
+        if (!item?.esExtra && !isDirect) {
+          const safeQty = resolveSafeRequestedQty(item?.cantidadSolicitada, resolveSafeRequestedQty(item?.cantidad, 1, false), false);
+          return {
+            ...item,
+            cantidadSolicitada: safeQty,
+            cantidadDespachada: safeQty,
+            solicitado: true,
+            despachado: false,
+            atendido: false,
+            recibido: false
+          };
+        }
+        return {
+          ...item,
+          solicitado: true,
+          despachado: false,
+          atendido: false,
+          recibido: false
+        };
+      })
     };
 
     const list = getLocalSolicitudes();
@@ -2175,9 +2251,29 @@ export const transferService = {
 
   async submitSolicitud(solicitudId) {
     if (!solicitudId) return false;
+    cancelDraftFirestoreWrite(solicitudId);
     const list = getLocalSolicitudes();
     const existing = list.find(s => s.id === solicitudId);
     const nowIso = new Date().toISOString();
+    const isDirect = isDirectDispatch(existing);
+    const normalizedItems = Array.isArray(existing?.items)
+      ? existing.items.map(item => {
+          if (!item?.esExtra && !isDirect) {
+            const safeQty = resolveSafeRequestedQty(item?.cantidadSolicitada, resolveSafeRequestedQty(item?.cantidad, 1, false), false);
+            return {
+              ...item,
+              cantidadSolicitada: safeQty,
+              cantidadDespachada: safeQty,
+              solicitado: true,
+              despachado: false,
+              atendido: false,
+              recibido: false
+            };
+          }
+          return item;
+        })
+      : existing?.items;
+
     const updateData = {
       estado: 'enviada',
       solicitada: true,
@@ -2194,7 +2290,8 @@ export const transferService = {
       recibido: false,
       enTransito: false,
       estadoRecepcion: 'pendiente',
-      fechaEnvio: nowIso
+      fechaEnvio: nowIso,
+      ...(normalizedItems ? { items: normalizedItems } : {})
     };
     const fullPayload = existing ? { ...existing, ...updateData } : { id: solicitudId, ...updateData };
 
@@ -2214,7 +2311,17 @@ export const transferService = {
 
     const updatedList = list.map(s => {
       if (s.id === solicitudId) {
-        const items = fullItems ? [...fullItems] : [...(s.items || [])];
+        const baseItems = fullItems
+          ? [...fullItems]
+          : normalizeItemsOnDispatchStart(s, [...(s.items || [])]);
+        const items = fullItems
+          ? baseItems.map((it, idx) => (idx === itemIndex || it?.esExtra || s.estado !== 'enviada' || isDirectDispatch(s))
+              ? it
+              : (() => {
+                  const safeQty = resolveSafeRequestedQty(it?.cantidadSolicitada, resolveSafeRequestedQty(it?.cantidad, 1, false), false);
+                  return { ...it, cantidadSolicitada: safeQty, cantidadDespachada: safeQty };
+                })())
+          : baseItems;
         if (!fullItems && items[itemIndex]) {
           const newVal = explicitValue !== undefined ? explicitValue : !items[itemIndex].atendido;
           items[itemIndex] = { ...items[itemIndex], atendido: newVal };
@@ -2243,7 +2350,17 @@ export const transferService = {
 
     const updatedList = list.map(s => {
       if (s.id === solicitudId) {
-        const items = fullItems ? [...fullItems] : [...(s.items || [])];
+        const baseItems = fullItems
+          ? [...fullItems]
+          : normalizeItemsOnDispatchStart(s, [...(s.items || [])]);
+        const items = fullItems
+          ? baseItems.map((it, idx) => (idx === itemIndex || it?.esExtra || s.estado !== 'enviada' || isDirectDispatch(s))
+              ? it
+              : (() => {
+                  const safeQty = resolveSafeRequestedQty(it?.cantidadSolicitada, resolveSafeRequestedQty(it?.cantidad, 1, false), false);
+                  return { ...it, cantidadSolicitada: safeQty, cantidadDespachada: safeQty };
+                })())
+          : baseItems;
         if (!fullItems && items[itemIndex]) {
           const shouldAtendido = Number(cantidadDespachada) > 0 ? true : items[itemIndex].atendido;
           items[itemIndex] = {

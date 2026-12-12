@@ -101,7 +101,7 @@ function getProgressFromOrder(order) {
     order.items.forEach((item, idx) => {
       const dispatched = getDispatchedQty(item);
       if (checked[idx] === undefined) {
-        checked[idx] = item.recibido !== undefined ? Boolean(item.recibido) : true;
+        checked[idx] = true;
       }
       if (observations[idx] === undefined && item.observacionRecepcion) {
         observations[idx] = item.observacionRecepcion;
@@ -121,7 +121,7 @@ function getProgressFromOrder(order) {
     order.resolucionFaltantes.itemsResolucion.filter(i => i.despachado).forEach((item, idx) => {
       const dispatched = getExpectedNewFaltanteQty(item, order);
       if (checkedFaltantes[idx] === undefined) {
-        checkedFaltantes[idx] = item.recibido !== undefined ? Boolean(item.recibido) : true;
+        checkedFaltantes[idx] = true;
       }
       if (faltantesQtys[idx] === undefined || !checkedFaltantes[idx]) {
         const itemRec = Number(item.cantidadRecibida);
@@ -131,8 +131,10 @@ function getProgressFromOrder(order) {
           faltantesQtys[idx] = dispatched;
         }
       }
-      const qty = faltantesQtys[idx] !== undefined ? faltantesQtys[idx] : dispatched;
-      if (qty < dispatched) {
+      const effectiveQty = checkedFaltantes[idx]
+        ? (faltantesQtys[idx] !== undefined ? faltantesQtys[idx] : dispatched)
+        : 0;
+      if (effectiveQty < dispatched) {
         if (faltanteObservations[idx] === undefined && item.observacionRecepcionReenvio) {
           faltanteObservations[idx] = item.observacionRecepcionReenvio;
         }
@@ -844,7 +846,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
       const updatedItems = (selectedOrder.items || []).map((it, idx) => ({
         ...it,
         recibido: true,
-        cantidadRecibida: getReceivedQty(idx, it),
+        cantidadRecibida: checkedItems[idx] !== false ? getReceivedQty(idx, it) : 0,
         cantidadEsperada: getDispatchedQty(it),
         cantidadDespachada: getDispatchedQty(it),
         observacionRecepcion: itemObservations[idx] || it.observacionRecepcion || ''
@@ -878,7 +880,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
         itemsActualizados: selectedOrder.items.map((it, idx) => ({
           ...it,
           recibido: Boolean(checkedItems[idx]),
-          cantidadRecibida: getReceivedQty(idx, it),
+          cantidadRecibida: checkedItems[idx] ? getReceivedQty(idx, it) : 0,
           cantidadEsperada: getDispatchedQty(it),
           cantidadDespachada: getDispatchedQty(it),
           observacionRecepcion: obsMap[idx] || it.observacionRecepcion || ''
@@ -907,7 +909,8 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
       newlyDispatched.forEach((item, idx) => {
         const dispatchedQty = getExpectedNewFaltanteQty(item, selectedOrder);
         const currentVal = newFaltantesQuantities[idx];
-        const receivedQty = currentVal !== undefined ? Number(currentVal) : dispatchedQty;
+        const isChecked = checkedNewFaltantes[idx] !== false;
+        const receivedQty = isChecked ? (currentVal !== undefined ? Number(currentVal) : dispatchedQty) : 0;
         const obs = newFaltanteObservations[idx] || item.observacion || '';
 
         if (receivedQty > 0) {
@@ -975,7 +978,8 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
     newlyDispatched.forEach((item, idx) => {
       const dispatchedQty = getExpectedNewFaltanteQty(item, selectedOrder);
       const currentVal = newFaltantesQuantities[idx];
-      const receivedQty = currentVal !== undefined ? Number(currentVal) : dispatchedQty;
+      const isChecked = checkedNewFaltantes[idx] !== false;
+      const receivedQty = isChecked ? (currentVal !== undefined ? Number(currentVal) : dispatchedQty) : 0;
       if (receivedQty < dispatchedQty) {
         itemsAunFaltantes.push(item);
       }
@@ -1527,9 +1531,10 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
                 const expected = getExpectedNewFaltanteQty(item, selectedOrder);
                 const isChecked = Boolean(checkedNewFaltantes[idx]);
                 const current = getReceivedNewFaltanteQty(idx, item);
+                const effectiveCurrent = isChecked ? current : 0;
                 const diff = current - expected;
                 const hasDiscrepancy = isChecked && diff !== 0;
-                const isUnderReceived = current < expected;
+                const isUnderReceived = expected > 0 && effectiveCurrent < expected;
                 const showObsField = isUnderReceived || activeFaltanteObservationIndex === idx;
 
                 const cantSolicitadaTotal = Number(
@@ -1596,7 +1601,11 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
                             <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-purple-100 text-purple-700 uppercase tracking-wider">
                               Reenvío de Faltante
                             </span>
-                            {isPartialReenvio ? (
+                            {!isChecked ? (
+                              <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-rose-100 text-rose-800 uppercase tracking-wider border border-rose-200">
+                                No recibido
+                              </span>
+                            ) : isPartialReenvio ? (
                               <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-amber-100 text-amber-800 uppercase tracking-wider border border-amber-200">
                                 Envío Parcial ({expected} de {cantFaltanteReportada} pz faltantes)
                               </span>
@@ -1605,7 +1614,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
                                 Completo ({expected} pz)
                               </span>
                             ) : null}
-                            {isUnderReceived && (
+                            {isChecked && isUnderReceived && (
                               <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-red-100 text-red-800 uppercase tracking-wider border border-red-200">
                                 {expected - current === 1 ? 'Falta 1 pz en reenvío' : `Faltan ${expected - current} pz en reenvío`}
                               </span>
@@ -1787,7 +1796,8 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
             const totalFaltantesAun = newlyDispatched.reduce((acc, item, idx) => {
               const dispatchedQty = getExpectedNewFaltanteQty(item, selectedOrder);
               const currentVal = newFaltantesQuantities[idx];
-              const receivedQty = currentVal !== undefined ? Number(currentVal) : dispatchedQty;
+              const isChecked = checkedNewFaltantes[idx] !== false;
+              const receivedQty = isChecked ? (currentVal !== undefined ? Number(currentVal) : dispatchedQty) : 0;
               return acc + Math.max(0, dispatchedQty - receivedQty);
             }, 0);
             const hasAunFaltantes = totalFaltantesAun > 0;
@@ -1863,7 +1873,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
             </div>
             <h2 className="text-xl font-extrabold text-slate-900 font-mono">{selectedOrder.folio || formatTransferFolio(selectedOrder)}</h2>
             <p className="text-xs text-slate-500">
-              Toca el producto para marcarlo conforme, o ajusta las cantidades recibidas con los botones [ - ] y [ + ].
+              Todos los productos inician marcados como conformes. Toca un producto si no fue recibido, o ajusta las cantidades recibidas con [ - ] y [ + ].
             </p>
             {(() => {
               const { dispatchObs } = getTransferObservations(selectedOrder);
@@ -1932,7 +1942,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
                     const current = getReceivedQty(index, item);
                     const diff = current - expected;
                     const hasDiscrepancy = isChecked && diff !== 0;
-                    const isAbsent = isChecked && current === 0;
+                    const isAbsent = isChecked && expected > 0 && current === 0;
                     const isMissing = isChecked && diff < 0 && current > 0;
                     const isExtra = isChecked && diff > 0;
 

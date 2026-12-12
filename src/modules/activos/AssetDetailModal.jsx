@@ -3,11 +3,12 @@
  * mostrando componentes, condición, auditoría e historial completo de bajas y reemplazos.
  */
 
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Package, Printer, Edit2, AlertTriangle, MapPin, Calendar, User } from 'lucide-react';
+import { X, Package, Printer, Edit2, AlertTriangle, MapPin, Calendar, User, ScanBarcode } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
-import { canUserManageAsset } from './activosService';
+import { canUserManageAsset, getAssetUnitComponents } from './activosService';
+import { AssetUnitChromeTabs } from './AssetUnitChromeTabs';
 
 function formatDateTime(iso) {
   if (!iso) return '-';
@@ -23,17 +24,56 @@ export function AssetDetailModal({
   onClose,
   asset = null,
   scanHint = null,
+  scanMatch = null,
   currentUser,
   onEdit,
   onLabels,
   onBaja
 }) {
   const { shouldRender, isClosing } = useModalAnimation({ isOpen, onClose });
+  const parsedScanMeta = useMemo(() => {
+    const raw = String(scanMatch?.rawCode || scanHint || '');
+    const hintUnitMatch = String(scanHint || '').match(/(?:Grupo|Unidad)\s+(\d+)/i);
+    const codeTagMatch = raw.match(/^(?:ACT-[A-Z0-9]+)(?:-U(\d+))?(?:-C(\d+))?/i);
+    const unitNum =
+      scanMatch?.unitIndex ||
+      (hintUnitMatch ? Number(hintUnitMatch[1]) : null) ||
+      (codeTagMatch?.[1] ? Number(codeTagMatch[1]) : null);
+    const compNum = codeTagMatch?.[2] ? Number(codeTagMatch[2]) : null;
+    return {
+      rawCode: String(scanMatch?.rawCode || '').trim().toUpperCase(),
+      unitIndex: unitNum || null,
+      compIndex: compNum || null,
+      componentId: scanMatch?.componentId || null
+    };
+  }, [scanHint, scanMatch]);
+
+  const [unitSelection, setUnitSelection] = useState({ assetId: null, scanKey: null, unit: 1 });
+  const scannedRowRef = useRef(null);
+
+  useEffect(() => {
+    if (!isOpen || !shouldRender || !scanHint) return;
+    const t = setTimeout(() => {
+      if (scannedRowRef.current) {
+        scannedRowRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 180);
+    return () => clearTimeout(t);
+  }, [isOpen, shouldRender, scanHint, asset?.id]);
+
   if (!shouldRender || !asset) return null;
 
   const canManage = canUserManageAsset(asset, currentUser);
   const bajas = Array.isArray(asset.bajas) ? asset.bajas : [];
   const isFullyDisposed = asset.estado === 'Dado de baja' || Number(asset.cantidadActiva ?? 0) === 0;
+  const totalUnits = Math.max(1, Number(asset.cantidadInicial || 1));
+  const defaultUnit = parsedScanMeta.unitIndex || 1;
+  const rawUnit =
+    unitSelection.assetId === asset.id && unitSelection.scanKey === scanHint
+      ? unitSelection.unit
+      : defaultUnit;
+  const activeUnit = Math.min(Math.max(1, rawUnit || 1), totalUnits);
+  const displayedComponents = asset.tipoRegistro === 'grupo' ? getAssetUnitComponents(asset, activeUnit) : [];
 
   return createPortal(
     <div
@@ -80,8 +120,9 @@ export function AssetDetailModal({
 
         <div className="p-5 space-y-4 overflow-y-auto">
           {scanHint && (
-            <div className="px-3.5 py-2 rounded-2xl bg-slate-100 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200 font-medium">
-              Etiqueta escaneada: <strong>{scanHint}</strong>
+            <div className="px-3.5 py-2.5 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200/80 dark:border-blue-800/60 text-xs text-blue-900 dark:text-blue-100 font-medium flex items-center gap-2">
+              <ScanBarcode className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+              <span>Etiqueta escaneada: <strong>{scanHint}</strong></span>
             </div>
           )}
 
@@ -139,30 +180,118 @@ export function AssetDetailModal({
           </div>
 
           {/* Componentes si es grupo */}
-          {asset.tipoRegistro === 'grupo' && Array.isArray(asset.componentes) && asset.componentes.length > 0 && (
-            <div className="space-y-2">
-              <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                Componentes por unidad ({asset.componentes.length} piezas)
-              </h4>
-              <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
-                {asset.componentes.map((comp, idx) => (
-                  <div key={comp.id || idx} className="px-3.5 py-2.5 bg-white dark:bg-slate-900">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-900 dark:text-white">
-                        {idx + 1}. {comp.nombre}
-                      </span>
-                      <span className="text-[11px] font-mono text-slate-400">
-                        {comp.codigoComponente || `${asset.codigoInventario}-C${idx + 1}`}
-                      </span>
-                    </div>
-                    {(comp.marca || comp.modelo || comp.numeroSerie || comp.observaciones) && (
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        {[comp.marca, comp.modelo, comp.numeroSerie ? `S/N: ${comp.numeroSerie}` : '', comp.observaciones].filter(Boolean).join(' • ')}
-                      </p>
-                    )}
-                  </div>
-                ))}
+          {asset.tipoRegistro === 'grupo' && displayedComponents.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                  {totalUnits > 1
+                    ? `Componentes del Grupo ${activeUnit} de ${totalUnits} (${displayedComponents.length} piezas)`
+                    : `Componentes del grupo (${displayedComponents.length} piezas)`}
+                </h4>
               </div>
+
+              <AssetUnitChromeTabs
+                tabs={
+                  totalUnits > 1
+                    ? Array.from({ length: totalUnits }, (_, uIdx) => {
+                        const uNum = uIdx + 1;
+                        const uComps = getAssetUnitComponents(asset, uNum);
+                        const hasDetails = uComps.some(
+                          (c) =>
+                            String(c?.marca || '').trim() ||
+                            String(c?.modelo || '').trim() ||
+                            String(c?.numeroSerie || '').trim() ||
+                            String(c?.observaciones || '').trim()
+                        );
+                        const isScannedTab = parsedScanMeta.unitIndex === uNum;
+                        return {
+                          key: uNum,
+                          label: `Grupo ${uNum}`,
+                          hasIndicator: hasDetails,
+                          badgeText: isScannedTab ? 'Escaneado' : ''
+                        };
+                      })
+                    : []
+                }
+                activeIndex={activeUnit - 1}
+                onSelect={(idx) => setUnitSelection({ assetId: asset.id, scanKey: scanHint, unit: idx + 1 })}
+              >
+                <div
+                  className={
+                    totalUnits > 1
+                      ? 'divide-y divide-slate-100 dark:divide-slate-800 -m-3 sm:-m-3.5'
+                      : 'divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden'
+                  }
+                >
+                  {displayedComponents.map((comp, idx) => {
+                    const compDisplayCode = totalUnits > 1
+                      ? `${asset.codigoInventario}-U${activeUnit}-C${idx + 1}`
+                      : (comp.codigoComponente || `${asset.codigoInventario}-C${idx + 1}`);
+                    const unitMatchesScan = !parsedScanMeta.unitIndex || parsedScanMeta.unitIndex === activeUnit;
+                    const isScannedComp = Boolean(
+                      scanHint &&
+                      unitMatchesScan &&
+                      (
+                        (parsedScanMeta.componentId && comp.id && comp.id === parsedScanMeta.componentId) ||
+                        (parsedScanMeta.compIndex && idx + 1 === parsedScanMeta.compIndex) ||
+                        (parsedScanMeta.rawCode && (
+                          compDisplayCode.toUpperCase() === parsedScanMeta.rawCode ||
+                          (comp.codigoComponente && String(comp.codigoComponente).trim().toUpperCase() === parsedScanMeta.rawCode) ||
+                          (comp.numeroSerie && String(comp.numeroSerie).trim().toUpperCase() === parsedScanMeta.rawCode)
+                        ))
+                      )
+                    );
+
+                    return (
+                      <div
+                        key={comp.id || idx}
+                        ref={isScannedComp ? scannedRowRef : null}
+                        className={`px-3.5 py-2.5 transition-colors ${
+                          isScannedComp
+                            ? 'bg-blue-50/90 dark:bg-blue-950/35 border-l-4 border-l-blue-600 dark:border-l-blue-400'
+                            : 'bg-white dark:bg-slate-900'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`text-xs font-semibold truncate ${
+                              comp.estado === 'Dado de baja'
+                                ? 'text-slate-400 dark:text-slate-500 line-through'
+                                : isScannedComp
+                                ? 'text-blue-950 dark:text-blue-100 font-bold'
+                                : 'text-slate-900 dark:text-white'
+                            }`}>
+                              {idx + 1}. {comp.nombre}
+                            </span>
+                            {comp.estado === 'Dado de baja' && (
+                              <span className="text-[10px] font-semibold text-red-600 dark:text-red-400 shrink-0">
+                                • Dado de baja
+                              </span>
+                            )}
+                            {isScannedComp && (
+                              <span className="px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-[10px] font-bold shrink-0">
+                                Escaneado
+                              </span>
+                            )}
+                          </div>
+                          <span className={`text-[11px] font-mono shrink-0 ${
+                            isScannedComp ? 'text-blue-700 dark:text-blue-300 font-bold' : 'text-slate-400'
+                          }`}>
+                            {compDisplayCode}
+                          </span>
+                        </div>
+                        {(comp.marca || comp.modelo || comp.numeroSerie || comp.observaciones) && (
+                          <p className={`text-[11px] mt-0.5 whitespace-pre-wrap ${
+                            isScannedComp ? 'text-blue-800/85 dark:text-blue-200/85' : 'text-slate-500 dark:text-slate-400'
+                          }`}>
+                            {[comp.marca, comp.modelo, comp.numeroSerie ? `S/N: ${comp.numeroSerie}` : '', comp.observaciones].filter(Boolean).join(' • ')}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </AssetUnitChromeTabs>
             </div>
           )}
 
@@ -190,7 +319,7 @@ export function AssetDetailModal({
                           ? 'Solo reemplazo'
                           : 'Solo baja'}{' '}
                         • {baja.cantidadAfectada} unid.
-                        {baja.componenteNombre ? ` (${baja.componenteNombre}${baja.juegoNumero ? ` #${baja.juegoNumero}` : ''})` : ''}
+                        {baja.componenteNombre ? ` (${baja.componenteNombre}${baja.juegoNumero ? ` • Grupo ${baja.juegoNumero}` : ''})` : ''}
                       </span>
                       <span className="text-[11px] text-slate-400">
                         {formatDateTime(baja.fechaBaja)}

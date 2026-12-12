@@ -1,14 +1,14 @@
 /**
- * Modal para registrar bajas parciales, totales o reemplazos de bienes y componentes.
+ * Modal paso a paso para registrar bajas parciales, totales o reemplazos de bienes y componentes.
  * Nunca elimina el registro: guarda fecha, usuario y motivo obligatorio en el historial.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { X, AlertTriangle, Loader2 } from 'lucide-react';
+import { X, AlertTriangle, Loader2, Check } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
-import { activosService, CONDICIONES_USO } from './activosService';
-import { playSuccessSound } from '../../shared';
+import { activosService, CONDICIONES_USO, getAssetUnitComponents } from './activosService';
+import { playSuccessSound, FloatingInput } from '../../shared';
 
 export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
   const { shouldRender, isClosing } = useModalAnimation({ isOpen, onClose });
@@ -30,13 +30,17 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
   const [errorMsg, setErrorMsg] = useState('');
   const [isSaving, setIsSaving] = useState(false);
 
+  const isGroup = asset?.tipoRegistro === 'grupo' && Array.isArray(asset?.componentes) && asset.componentes.length > 0;
+  const totalGrupos = Math.max(1, Number(asset?.cantidadInicial || 1));
+
   useEffect(() => {
     if (!isOpen || !asset) return;
     setErrorMsg('');
     setTipoBaja('solo_baja');
     setScopeTipo('bien');
-    setComponenteId(asset.componentes?.[0]?.id || '');
-    setJuegoNumero('');
+    const singleGroup = Math.max(1, Number(asset.cantidadInicial || 1)) === 1;
+    setJuegoNumero(singleGroup ? '1' : '');
+    setComponenteId(singleGroup ? (asset.componentes?.[0]?.id || '') : '');
     setCantidadAfectada('1');
     setMotivo('');
     setReemplazoNombre(asset.nombre || '');
@@ -47,16 +51,55 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
     setReemplazoCondicion('Nuevo');
   }, [isOpen, asset]);
 
+  const activeGroupNum = juegoNumero ? Number(juegoNumero) : (totalGrupos === 1 ? 1 : null);
+
+  const groupComponents = useMemo(() => {
+    if (!isGroup || !asset || !activeGroupNum) return [];
+    return getAssetUnitComponents(asset, activeGroupNum);
+  }, [isGroup, asset, activeGroupNum]);
+
   if (!shouldRender || !asset) return null;
 
-  const isGroup = asset.tipoRegistro === 'grupo' && Array.isArray(asset.componentes) && asset.componentes.length > 0;
   const maxActivas = Math.max(0, Number(asset.cantidadActiva ?? asset.cantidadInicial ?? 0));
   const needsReplacementFields = tipoBaja === 'baja_y_reemplazo' || tipoBaja === 'solo_reemplazo';
+
+  const handleSelectScope = (nextScope) => {
+    setErrorMsg('');
+    setScopeTipo(nextScope);
+    if (nextScope === 'componente') {
+      if (totalGrupos === 1) {
+        setJuegoNumero('1');
+        const comps = getAssetUnitComponents(asset, 1);
+        setComponenteId((prev) => (comps.some(c => c.id === prev) ? prev : (comps[0]?.id || '')));
+      } else {
+        setJuegoNumero('');
+        setComponenteId('');
+      }
+    }
+  };
+
+  const handleSelectGroupNum = (num) => {
+    setErrorMsg('');
+    setJuegoNumero(String(num));
+    const comps = getAssetUnitComponents(asset, num);
+    setComponenteId((prev) => (comps.some(c => c.id === prev) ? prev : ''));
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (isSaving) return;
     setErrorMsg('');
+
+    if (isGroup && scopeTipo === 'componente') {
+      if (!activeGroupNum) {
+        setErrorMsg('Selecciona primero a qué grupo pertenece el componente.');
+        return;
+      }
+      if (!componenteId) {
+        setErrorMsg(`Toca el componente del Grupo ${activeGroupNum} que deseas seleccionar.`);
+        return;
+      }
+    }
 
     if (!motivo.trim()) {
       setErrorMsg('El motivo de la baja o reemplazo es obligatorio.');
@@ -65,12 +108,14 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
 
     const qty = Math.max(1, parseInt(cantidadAfectada || '1', 10) || 1);
     if (scopeTipo === 'bien' && tipoBaja !== 'solo_reemplazo' && qty > maxActivas) {
-      setErrorMsg(`Solo hay ${maxActivas} unidad(es) activa(s) disponible(s) para dar de baja.`);
+      setErrorMsg(
+        `Solo hay ${maxActivas} ${isGroup ? 'grupo(s) activo(s)' : 'unidad(es) activa(s)'} disponible(s) para dar de baja.`
+      );
       return;
     }
 
     const selectedComp = isGroup && scopeTipo === 'componente'
-      ? asset.componentes.find(c => c.id === componenteId)
+      ? (groupComponents.find(c => c.id === componenteId) || asset.componentes.find(c => c.id === componenteId))
       : null;
 
     setIsSaving(true);
@@ -82,7 +127,7 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
           scopeTipo,
           componenteId: selectedComp?.id || '',
           componenteNombre: selectedComp?.nombre || '',
-          juegoNumero: juegoNumero ? Number(juegoNumero) : null,
+          juegoNumero: activeGroupNum || null,
           cantidadAfectada: qty,
           motivo: motivo.trim(),
           reemplazoNombre: reemplazoNombre.trim(),
@@ -103,6 +148,8 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
     }
   };
 
+  const selectedCompObj = groupComponents.find(c => c.id === componenteId);
+
   return createPortal(
     <div
       className={`fixed inset-0 z-[130] flex items-center justify-center p-3 sm:p-4 bg-slate-950/65 backdrop-blur-xs transition-opacity duration-200 ${
@@ -116,7 +163,7 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
           isClosing ? 'scale-95 opacity-0' : 'scale-100 opacity-100'
         }`}
       >
-        <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-center">
               <AlertTriangle className="w-4.5 h-4.5" />
@@ -150,10 +197,10 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
             </div>
           )}
 
-          {/* Tipo de acción */}
+          {/* Paso 1: Tipo de movimiento */}
           <div>
             <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1.5">
-              Tipo de movimiento *
+              1. Tipo de movimiento *
             </label>
             <div className="grid grid-cols-3 gap-2">
               {[
@@ -177,31 +224,31 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
             </div>
           </div>
 
-          {/* Alcance si es grupo */}
+          {/* Paso 2: ¿A qué aplica dentro del grupo? */}
           {isGroup && (
             <div>
               <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1.5">
-                ¿A qué aplica dentro del grupo?
+                2. ¿A qué aplica dentro del grupo?
               </label>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => setScopeTipo('bien')}
-                  className={`py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                  onClick={() => handleSelectScope('bien')}
+                  className={`py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer transition-all ${
                     scopeTipo === 'bien'
-                      ? 'bg-slate-100 dark:bg-slate-800 border-slate-400 text-slate-900 dark:text-white'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  Unidad / Paquete completo
+                  Paquete completo
                 </button>
                 <button
                   type="button"
-                  onClick={() => setScopeTipo('componente')}
-                  className={`py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                  onClick={() => handleSelectScope('componente')}
+                  className={`py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer transition-all ${
                     scopeTipo === 'componente'
-                      ? 'bg-slate-100 dark:bg-slate-800 border-slate-400 text-slate-900 dark:text-white'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                   }`}
                 >
                   Componente específico
@@ -210,135 +257,195 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
             </div>
           )}
 
-          {isGroup && scopeTipo === 'componente' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1">
-                  Pieza / Componente
-                </label>
-                <select
-                  value={componenteId}
-                  onChange={(e) => setComponenteId(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white"
-                >
-                  {asset.componentes.map((c) => (
-                    <option key={c.id} value={c.id}>{c.nombre}</option>
-                  ))}
-                </select>
+          {/* Paso 3: Selección de grupo (si hay más de 1) */}
+          {isGroup && scopeTipo === 'componente' && totalGrupos > 1 && (
+            <div>
+              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1.5">
+                3. ¿A qué grupo pertenece? *
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {Array.from({ length: totalGrupos }, (_, idx) => {
+                  const num = idx + 1;
+                  const active = activeGroupNum === num;
+                  return (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() => handleSelectGroupNum(num)}
+                      className={`px-3 py-1.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
+                        active
+                          ? 'bg-blue-600 border-blue-600 text-white shadow-xs'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-slate-300 dark:hover:border-slate-600'
+                      }`}
+                    >
+                      Grupo {num}
+                    </button>
+                  );
+                })}
               </div>
-              <div>
-                <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1">
-                  No. de juego (opcional, 1..{asset.cantidadInicial})
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={asset.cantidadInicial || 1}
-                  value={juegoNumero}
-                  onChange={(e) => setJuegoNumero(e.target.value)}
-                  placeholder="Ej. 2"
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white"
-                />
+            </div>
+          )}
+
+          {/* Paso 4: Tocar la pieza/componente específico de ese grupo */}
+          {isGroup && scopeTipo === 'componente' && activeGroupNum && (
+            <div>
+              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1.5">
+                {totalGrupos > 1 ? `4. Toca la pieza del Grupo ${activeGroupNum} *` : '3. Toca la pieza del grupo *'}
+              </label>
+              <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl overflow-hidden">
+                {groupComponents.map((comp, idx) => {
+                  const isSelected = comp.id === componenteId;
+                  const specTxt = [
+                    comp.marca,
+                    comp.modelo,
+                    comp.numeroSerie ? `S/N: ${comp.numeroSerie}` : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' • ');
+                  return (
+                    <button
+                      key={comp.id || idx}
+                      type="button"
+                      onClick={() => {
+                        setErrorMsg('');
+                        setComponenteId(comp.id);
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2.5 transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100'
+                          : 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold truncate">
+                          {idx + 1}. {comp.nombre}
+                          {comp.estado === 'Dado de baja' && (
+                            <span className="ml-1.5 text-[10px] font-semibold text-red-600 dark:text-red-400">
+                              • Dado de baja
+                            </span>
+                          )}
+                        </p>
+                        {specTxt && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                            {specTxt}
+                          </p>
+                        )}
+                      </div>
+                      <span
+                        className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 border ${
+                          isSelected
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : 'border-slate-300 dark:border-slate-600'
+                        }`}
+                      >
+                        {isSelected && <Check className="w-3 h-3" />}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
 
           {/* Cantidad (parcial o total) */}
           {(scopeTipo === 'bien' && tipoBaja !== 'solo_reemplazo') && (
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1">
-                  Cantidad a dar de baja (máx. {maxActivas}) *
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={Math.max(1, maxActivas)}
-                  value={cantidadAfectada}
-                  onChange={(e) => setCantidadAfectada(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 dark:text-white"
-                />
-              </div>
-              <div className="flex items-end pb-1">
-                <button
-                  type="button"
-                  onClick={() => setCantidadAfectada(String(maxActivas))}
-                  className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                >
-                  Baja total ({maxActivas})
-                </button>
-              </div>
+            <div className="grid grid-cols-2 gap-3 items-stretch pt-1">
+              <FloatingInput
+                type="number"
+                required
+                min={1}
+                max={Math.max(1, maxActivas)}
+                label={`Cantidad a dar de baja (máx. ${maxActivas})`}
+                value={cantidadAfectada}
+                onChange={(e) => setCantidadAfectada(e.target.value)}
+                className="font-mono font-bold"
+              />
+              <button
+                type="button"
+                onClick={() => setCantidadAfectada(String(maxActivas))}
+                className="px-3.5 py-3 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer transition-colors"
+              >
+                Baja total ({maxActivas})
+              </button>
             </div>
           )}
 
           {/* Motivo obligatorio */}
-          <div>
-            <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1">
-              Motivo de la baja o reemplazo *
-            </label>
-            <textarea
+          <div className="pt-1">
+            <FloatingInput
+              label="Motivo de la baja o reemplazo"
+              required
+              multiline
               rows={2}
               value={motivo}
               onChange={(e) => setMotivo(e.target.value)}
               placeholder="Ej. Daño eléctrico irreversible, pantalla rota, reemplazo por garantía..."
-              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500 resize-none"
             />
           </div>
 
-          {/* Datos del equipo reemplazo */}
+          {/* Datos del equipo o pieza de reemplazo */}
           {needsReplacementFields && (
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700 space-y-2.5">
-              <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                Datos del equipo o pieza de reemplazo
-              </p>
+            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700 space-y-3">
+              <div>
+                <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                  Datos del equipo o pieza de reemplazo
+                </p>
+                {isGroup && scopeTipo === 'componente' && activeGroupNum && selectedCompObj && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Actualizará <strong>{selectedCompObj.nombre}</strong> en el <strong>Grupo {activeGroupNum}</strong>.
+                  </p>
+                )}
+              </div>
+
               {tipoBaja === 'baja_y_reemplazo' && scopeTipo === 'bien' && (
-                <input
-                  type="text"
+                <FloatingInput
+                  label="Nombre del nuevo bien"
                   value={reemplazoNombre}
                   onChange={(e) => setReemplazoNombre(e.target.value)}
                   placeholder="Nombre del nuevo bien"
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-900 dark:text-white"
                 />
               )}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <input
-                  type="text"
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-0.5">
+                <FloatingInput
+                  label="Marca (opcional)"
                   value={reemplazoMarca}
                   onChange={(e) => setReemplazoMarca(e.target.value)}
                   placeholder="Marca"
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
                 />
-                <input
-                  type="text"
+                <FloatingInput
+                  label="Modelo (opcional)"
                   value={reemplazoModelo}
                   onChange={(e) => setReemplazoModelo(e.target.value)}
                   placeholder="Modelo"
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
                 />
-                <input
-                  type="text"
+                <FloatingInput
+                  label="No. de serie (opcional)"
                   value={reemplazoSerie}
                   onChange={(e) => setReemplazoSerie(e.target.value)}
                   placeholder="No. Serie"
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs font-mono text-slate-900 dark:text-white"
+                  className="font-mono"
                 />
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <select
-                  value={reemplazoCondicion}
-                  onChange={(e) => setReemplazoCondicion(e.target.value)}
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
-                >
-                  {CONDICIONES_USO.map(c => (
-                    <option key={c} value={c}>Condición: {c}</option>
-                  ))}
-                </select>
-                <input
-                  type="text"
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5 items-stretch">
+                <div className="relative">
+                  <span className="absolute top-0 left-3 -translate-y-1/2 bg-white dark:bg-slate-900 px-1.5 text-[10px] font-bold text-slate-600 dark:text-slate-400 rounded-md z-10 pointer-events-none select-none">
+                    Condición de uso
+                  </span>
+                  <select
+                    value={reemplazoCondicion}
+                    onChange={(e) => setReemplazoCondicion(e.target.value)}
+                    className="w-full h-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 focus:border-2 focus:border-blue-500 rounded-2xl px-3.5 py-3 text-xs text-slate-900 dark:text-white outline-none transition-all duration-200"
+                  >
+                    {CONDICIONES_USO.map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+                <FloatingInput
+                  label="Observaciones del reemplazo"
                   value={reemplazoObservaciones}
                   onChange={(e) => setReemplazoObservaciones(e.target.value)}
                   placeholder="Observaciones del reemplazo"
-                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-900 dark:text-white"
                 />
               </div>
             </div>

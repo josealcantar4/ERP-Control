@@ -22,6 +22,7 @@ export {
   isAreaExcludedFromTransfers,
   isDirectDispatch,
   isNoAreaValue,
-  getTransferObservations
+  getTransferObservations,
+  resolveSafeRequestedQty
 } from './transferService';
 export { TransferDetailModal } from './TransferDetailModal';

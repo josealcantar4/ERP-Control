@@ -8,7 +8,7 @@ import { createPortal } from 'react-dom';
 import { X, Layers, Plus, Trash2, Loader2, Lock } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
 import { activosService, isAssetAdmin, canUserManageSubarea, normalizeAssetStr } from './activosService';
-import { playSuccessSound } from '../../shared';
+import { playSuccessSound, FloatingInput } from '../../shared';
 
 export function AssetSubareasModal({
   isOpen,
@@ -30,9 +30,10 @@ export function AssetSubareasModal({
   useEffect(() => {
     if (isOpen) {
       setSelectedSede((prev) => (isAdmin ? (prev || currentUser?.sede || sedesList[0]?.nombre || '') : (currentUser?.sede || '')));
+      setSelectedArea((prev) => (isAdmin ? prev : (currentUser?.area || '')));
       setErrorMsg('');
     }
-  }, [isOpen, isAdmin, currentUser?.sede, sedesList]);
+  }, [isOpen, isAdmin, currentUser?.sede, currentUser?.area, sedesList]);
 
   const availableAreasForSede = useMemo(() => {
     const sedeObj = sedesList.find(s => normalizeAssetStr(s.nombre) === normalizeAssetStr(selectedSede));
@@ -146,33 +147,41 @@ export function AssetSubareasModal({
                 </select>
               </div>
               <div>
-                <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mb-1">Área (opcional)</label>
+                <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mb-1">Área {!isAdmin ? '' : '(opcional)'}</label>
                 <select
-                  value={selectedArea}
+                  value={isAdmin ? selectedArea : (currentUser?.area || '')}
+                  disabled={!isAdmin}
                   onChange={(e) => setSelectedArea(e.target.value)}
-                  className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+                  className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs text-slate-900 dark:text-white disabled:opacity-70"
                 >
-                  <option value="">General / Toda la sede</option>
-                  {availableAreasForSede.map((aName) => (
-                    <option key={aName} value={aName}>{aName}</option>
-                  ))}
+                  {isAdmin ? (
+                    <>
+                      <option value="">General / Toda la sede</option>
+                      {availableAreasForSede.map((aName) => (
+                        <option key={aName} value={aName}>{aName}</option>
+                      ))}
+                    </>
+                  ) : (
+                    <option value={currentUser?.area || ''}>
+                      {currentUser?.area || 'General / Toda la sede'}
+                    </option>
+                  )}
                 </select>
               </div>
             </div>
 
-            <div className="flex gap-2">
-              <input
-                type="text"
+            <div className="flex items-center gap-2 pt-1">
+              <FloatingInput
+                label="Nombre de la sub-área"
                 value={nombreSubarea}
                 onChange={(e) => setNombreSubarea(e.target.value)}
                 placeholder="Ej. Caja 1, Mostrador, Almacén..."
                 maxLength={50}
-                className="flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
               />
               <button
                 type="submit"
                 disabled={!nombreSubarea.trim() || !selectedSede || isSaving}
-                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="px-4 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
               >
                 {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
                 <span>Crear</span>

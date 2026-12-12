@@ -27,7 +27,7 @@ import {
   BookmarkPlus,
   Building2
 } from 'lucide-react';
-import { transferService, formatTransferFolio, canUserDispatch, playCheckSound, playOrderSuccessSound, formatOrderRequestedBy, isDirectDispatch, getTransferObservations } from '../transferencias';
+import { transferService, formatTransferFolio, canUserDispatch, playCheckSound, playOrderSuccessSound, formatOrderRequestedBy, isDirectDispatch, getTransferObservations, resolveSafeRequestedQty } from '../transferencias';
 import { userService } from '../usuarios/userService';
 import { catalogService } from '../catalogo/catalogService';
 import { BarcodeScannerModal } from '../../shared/BarcodeScannerModal';
@@ -629,11 +629,19 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       delete justificationDebounceRef.current[index];
     }
 
+    const isStartingDispatch = selectedSolicitud.estado === 'enviada' && !isDirectDispatch(selectedSolicitud);
     const updatedItems = (selectedSolicitud.items || []).map((it, idx) => {
+      const normalizedItem =
+        isStartingDispatch && !it.esExtra
+          ? (() => {
+              const safeQty = resolveSafeRequestedQty(it.cantidadSolicitada, resolveSafeRequestedQty(it.cantidad, 1, false), false);
+              return { ...it, cantidadSolicitada: safeQty, cantidadDespachada: safeQty };
+            })()
+          : it;
       if (idx === index) {
-        return { ...it, atendido: willBeChecked };
+        return { ...normalizedItem, atendido: willBeChecked };
       }
-      return it;
+      return normalizedItem;
     });
     const newEstado = selectedSolicitud.estado === 'enviada' ? 'en_despacho' : selectedSolicitud.estado;
     const updatedSol = {
@@ -814,12 +822,25 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
 
     const shouldBeAtendido = validQty > 0 ? true : item.atendido;
 
-    const updatedItems = [...selectedSolicitud.items];
-    updatedItems[index] = {
-      ...item,
-      cantidadDespachada: validQty,
-      atendido: shouldBeAtendido
-    };
+    const isStartingDispatch = selectedSolicitud.estado === 'enviada' && !isDirectDispatch(selectedSolicitud);
+    const updatedItems = (selectedSolicitud.items || []).map((it, idx) => {
+      if (idx === index) {
+        const safeReq = !it.esExtra
+          ? resolveSafeRequestedQty(it.cantidadSolicitada, resolveSafeRequestedQty(it.cantidad, 1, false), false)
+          : it.cantidadSolicitada;
+        return {
+          ...it,
+          ...(!it.esExtra && isStartingDispatch ? { cantidadSolicitada: safeReq } : {}),
+          cantidadDespachada: validQty,
+          atendido: shouldBeAtendido
+        };
+      }
+      if (isStartingDispatch && !it.esExtra) {
+        const safeQty = resolveSafeRequestedQty(it.cantidadSolicitada, resolveSafeRequestedQty(it.cantidad, 1, false), false);
+        return { ...it, cantidadSolicitada: safeQty, cantidadDespachada: safeQty };
+      }
+      return it;
+    });
     const newEstado = selectedSolicitud.estado === 'enviada' ? 'en_despacho' : selectedSolicitud.estado;
     const updatedSol = { ...selectedSolicitud, items: updatedItems, estado: newEstado };
     setSelectedSolicitud(updatedSol);
@@ -969,11 +990,17 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       try {
         sessionStorage.removeItem('erp_despachar_solicitud_id');
 
+        const isUnstartedOrder = currentSol.estado === 'enviada' && !isDirectDispatch(currentSol);
         const itemsFinal = (currentSol.items || []).map(item => {
-          const despQty = item.cantidadDespachada !== undefined
-            ? Number(item.cantidadDespachada)
-            : (item.esExtra ? Number(item.cantidad || 1) : Number(item.cantidadSolicitada ?? 1));
-          const requestedQty = item.esExtra ? 0 : Number(item.cantidadSolicitada ?? 1);
+          const safeReqQty = item.esExtra
+            ? 0
+            : resolveSafeRequestedQty(item.cantidadSolicitada, resolveSafeRequestedQty(item.cantidad, 1, false), false);
+          const despQty = !item.esExtra && isUnstartedOrder
+            ? safeReqQty
+            : (item.cantidadDespachada !== undefined
+                ? Number(item.cantidadDespachada)
+                : (item.esExtra ? Number(item.cantidad || 1) : safeReqQty));
+          const requestedQty = item.esExtra ? 0 : safeReqQty;
           const hasQtyDiff = item.esExtra || despQty !== requestedQty;
           const motivoClean = hasQtyDiff
             ? (item.motivoAjusteDespacho
@@ -983,6 +1010,7 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
 
           const nextItem = {
             ...item,
+            ...(!item.esExtra && isUnstartedOrder ? { cantidadSolicitada: safeReqQty } : {}),
             cantidadDespachada: despQty
           };
           if (motivoClean) {
@@ -996,9 +1024,9 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
         });
 
         const ajustesDespacho = itemsFinal
-          .filter(i => !i.esExtra && i.cantidadDespachada !== Number(i.cantidadSolicitada ?? 1))
+          .filter(i => !i.esExtra && i.cantidadDespachada !== resolveSafeRequestedQty(i.cantidadSolicitada, 1, false))
           .map(i => {
-            const solQty = Number(i.cantidadSolicitada ?? 1);
+            const solQty = resolveSafeRequestedQty(i.cantidadSolicitada, 1, false);
             const despQty = Number(i.cantidadDespachada);
             return {
               codigo: i.codigo,
@@ -1071,9 +1099,15 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
               </span>
               <span className="font-mono text-[11px] text-slate-500 font-semibold">
                 {uninspectedItems.reduce((acc, it) => {
-                  const q = it.cantidadDespachada !== undefined
-                    ? Number(it.cantidadDespachada)
-                    : (it.esExtra ? Number(it.cantidad || 1) : Number(it.cantidadSolicitada || 1));
+                  const isUnstartedIt = !it.esExtra && selectedSolicitud.estado === 'enviada' && !isDirectDispatch(selectedSolicitud);
+                  const safeReq = !it.esExtra
+                    ? resolveSafeRequestedQty(it.cantidadSolicitada, resolveSafeRequestedQty(it.cantidad, 1, false), false)
+                    : 1;
+                  const q = isUnstartedIt
+                    ? safeReq
+                    : (it.cantidadDespachada !== undefined
+                        ? Number(it.cantidadDespachada)
+                        : (it.esExtra ? Number(it.cantidad || 1) : safeReq));
                   return acc + q;
                 }, 0)} pzas totales
               </span>
@@ -1081,9 +1115,15 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
 
             <div className="max-h-48 sm:max-h-56 overflow-y-auto divide-y divide-slate-100 rounded-2xl border border-red-200/80 bg-red-50/40 p-2 text-xs overscroll-contain shadow-2xs">
               {uninspectedItems.map((item, idx) => {
-                const qty = item.cantidadDespachada !== undefined
-                  ? Number(item.cantidadDespachada)
-                  : (item.esExtra ? Number(item.cantidad || 1) : Number(item.cantidadSolicitada || 1));
+                const isUnstartedItem = !item.esExtra && selectedSolicitud.estado === 'enviada' && !isDirectDispatch(selectedSolicitud);
+                const safeReq = !item.esExtra
+                  ? resolveSafeRequestedQty(item.cantidadSolicitada, resolveSafeRequestedQty(item.cantidad, 1, false), false)
+                  : 1;
+                const qty = isUnstartedItem
+                  ? safeReq
+                  : (item.cantidadDespachada !== undefined
+                      ? Number(item.cantidadDespachada)
+                      : (item.esExtra ? Number(item.cantidad || 1) : safeReq));
                 return (
                   <div key={idx} className="py-2 first:pt-1 last:pb-1 flex items-center justify-between gap-2.5">
                     <div className="min-w-0 flex-1">
@@ -1974,10 +2014,16 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   {indexedOrderItems.map(({ item, index }) => {
                     const isExtra = Boolean(item.esExtra);
-                    const requestedQty = isExtra ? undefined : Number(item.cantidadSolicitada ?? 1);
-                    const currentQty = item.cantidadDespachada !== undefined
-                      ? Number(item.cantidadDespachada)
-                      : (isExtra ? Number(item.cantidad || 1) : Number(item.cantidadSolicitada ?? 1));
+                    const safeReqQty = isExtra
+                      ? undefined
+                      : resolveSafeRequestedQty(item.cantidadSolicitada, resolveSafeRequestedQty(item.cantidad, 1, false), false);
+                    const requestedQty = safeReqQty;
+                    const isUnstartedRequested = !isExtra && selectedSolicitud.estado === 'enviada' && !isDirectDispatch(selectedSolicitud);
+                    const currentQty = isUnstartedRequested
+                      ? safeReqQty
+                      : (item.cantidadDespachada !== undefined
+                          ? Number(item.cantidadDespachada)
+                          : (isExtra ? Number(item.cantidad || 1) : safeReqQty));
                     const hasFaltante = !isExtra && currentQty < requestedQty;
                     const hasExcedente = !isExtra && currentQty > requestedQty;
                     const diffExtra = hasExcedente ? currentQty - requestedQty : 0;

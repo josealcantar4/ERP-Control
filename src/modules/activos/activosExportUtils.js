@@ -3,8 +3,9 @@
  * con código de barras Code 128B para el módulo Inventario de Activos.
  */
 
-import { shareOrDownloadFile } from '../../shared/shareUtils';
+import { shareOrDownloadFile, downloadBlobFile } from '../../shared/shareUtils';
 import { getCode128BarRuns } from './code128Utils';
+import { getAssetUnitComponents } from './activosService';
 
 function formatDateShort(iso) {
   if (!iso) return '-';
@@ -22,13 +23,90 @@ function formatLocation(asset) {
   return [asset?.sede, asset?.area, asset?.subarea].filter(Boolean).join(' • ') || '-';
 }
 
+function formatSingleCompLine(c, idx) {
+  const tech = [
+    c?.marca,
+    c?.modelo,
+    c?.numeroSerie ? `S/N:${c.numeroSerie}` : '',
+    c?.observaciones ? `Nota:${c.observaciones}` : '',
+    c?.estado === 'Dado de baja' ? 'BAJA' : ''
+  ].filter(Boolean).join(' • ');
+  const base = `${idx + 1}. ${c?.nombre || ''}${c?.cantidadPorGrupo > 1 ? ` (x${c.cantidadPorGrupo})` : ''}`;
+  return tech ? `${base} [${tech}]` : base;
+}
+
 function formatComponentsSummary(asset) {
   if (asset?.tipoRegistro !== 'grupo' || !Array.isArray(asset.componentes) || asset.componentes.length === 0) {
     return '-';
   }
-  return asset.componentes
-    .map((c, idx) => `${idx + 1}. ${c.nombre}${c.cantidadPorGrupo > 1 ? ` (x${c.cantidadPorGrupo})` : ''}`)
-    .join(' | ');
+
+  const totalUnits = Array.isArray(asset.unidadesDetalle) && asset.unidadesDetalle.length > 0
+    ? asset.unidadesDetalle.length
+    : Math.max(1, Number(asset.cantidadInicial || 1));
+
+  if (totalUnits <= 1) {
+    const unitComps = getAssetUnitComponents(asset, 1);
+    return unitComps.map((c, idx) => formatSingleCompLine(c, idx)).join('\n');
+  }
+
+  const groupLines = [];
+  for (let u = 1; u <= totalUnits; u++) {
+    const uComps = getAssetUnitComponents(asset, u);
+    const itemsTxt = uComps.map((c, idx) => formatSingleCompLine(c, idx)).join(' | ');
+    groupLines.push(`Grupo ${u}: ${itemsTxt}`);
+  }
+  return groupLines.join('\n');
+}
+
+/**
+ * Ajusta dinámicamente el ancho de todas las columnas y la altura de cada fila en Excel
+ * según el contenido real y los saltos de línea, evitando textos recortados.
+ */
+function autoFitExcelSheet(sheet, headerRowNumber = 1, dataStartRow = 2, columnCaps = {}) {
+  const colCount = sheet.columnCount || (sheet.columns?.length || 0);
+  if (!colCount) return;
+
+  const computedWidths = [];
+  for (let c = 1; c <= colCount; c++) {
+    const cap = columnCaps[c] || {};
+    const minW = cap.min ?? 12;
+    const maxW = cap.max ?? 58;
+    const baseW = sheet.getColumn(c).width || minW;
+    let widestLine = Math.max(minW - 3, baseW - 3);
+
+    for (let r = headerRowNumber; r <= sheet.rowCount; r++) {
+      const val = sheet.getRow(r).getCell(c).value;
+      const str = val === null || val === undefined ? '' : String(val);
+      if (!str) continue;
+      str.split(/\r?\n/).forEach((line) => {
+        if (line.length > widestLine) widestLine = line.length;
+      });
+    }
+
+    const finalW = Math.max(minW, Math.min(maxW, Math.ceil(widestLine + 4)));
+    sheet.getColumn(c).width = finalW;
+    computedWidths[c] = finalW;
+  }
+
+  for (let r = dataStartRow; r <= sheet.rowCount; r++) {
+    const row = sheet.getRow(r);
+    let maxLines = 1;
+
+    for (let c = 1; c <= colCount; c++) {
+      const cell = row.getCell(c);
+      const val = cell.value;
+      const str = val === null || val === undefined ? '' : String(val);
+      if (!str) continue;
+
+      const usableCols = Math.max(8, (computedWidths[c] || 14) - 3);
+      const lines = str.split(/\r?\n/).reduce((sum, seg) => {
+        return sum + Math.max(1, Math.ceil(seg.length / usableCols));
+      }, 0);
+      if (lines > maxLines) maxLines = lines;
+    }
+
+    row.height = Math.max(22, Math.ceil(maxLines * 14.5 + 8));
+  }
 }
 
 function getBajaTypeLabel(tipoBaja) {
@@ -136,6 +214,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
   });
 
   const allBajasRows = [];
+  const groupDetailRows = [];
 
   list.forEach((b, idx) => {
     const row = sheet.getRow(5 + idx);
@@ -159,14 +238,13 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
       formatDateShort(b.createdAt),
       b.createdByNombre || b.createdBy || ''
     ];
-    row.height = 22;
     row.eachCell({ includeEmpty: true }, (cell, colNum) => {
       cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
       cell.border = thinBorder;
       cell.alignment = {
         vertical: 'middle',
         horizontal: [1, 3, 8, 9, 10, 11, 17].includes(colNum) ? 'center' : 'left',
-        wrapText: [2, 15, 16].includes(colNum)
+        wrapText: true
       };
       if (colNum === 1 || colNum === 14) {
         cell.numFmt = '@';
@@ -175,6 +253,34 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
       }
     });
+
+    if (b.tipoRegistro === 'grupo' && Array.isArray(b.componentes) && b.componentes.length > 0) {
+      const totalGroups = Array.isArray(b.unidadesDetalle) && b.unidadesDetalle.length > 0
+        ? b.unidadesDetalle.length
+        : Math.max(1, Number(b.cantidadInicial || 1));
+
+      for (let g = 1; g <= totalGroups; g++) {
+        const gComps = getAssetUnitComponents(b, g);
+        gComps.forEach((comp, cIdx) => {
+          groupDetailRows.push({
+            codigoBien: b.codigoInventario || '',
+            paquete: b.nombre || '',
+            ubicacion: formatLocation(b),
+            grupoLabel: totalGroups > 1 ? `Grupo ${g}` : 'Grupo 1',
+            piezaNum: cIdx + 1,
+            piezaNombre: comp.nombre || '',
+            codigoPieza: totalGroups > 1
+              ? `${b.codigoInventario}-U${g}-C${cIdx + 1}`
+              : (comp.codigoComponente || `${b.codigoInventario}-C${cIdx + 1}`),
+            marca: comp.marca || '',
+            modelo: comp.modelo || '',
+            serie: comp.numeroSerie || '',
+            estado: comp.estado || 'En buen estado',
+            notas: comp.observaciones || ''
+          });
+        });
+      }
+    }
 
     if (Array.isArray(b.bajas)) {
       b.bajas.forEach((baja) => {
@@ -186,8 +292,8 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
           tipo: getBajaTypeLabel(baja.tipoBaja),
           cantidad: Number(baja.cantidadAfectada || 1),
           pieza: baja.componenteNombre
-            ? `${baja.componenteNombre}${baja.juegoNumero ? ` (Juego ${baja.juegoNumero})` : ''}`
-            : (baja.juegoNumero ? `Unidad ${baja.juegoNumero}` : 'Bien / Unidad'),
+            ? `${baja.componenteNombre}${baja.juegoNumero ? ` (Grupo ${baja.juegoNumero})` : ''}`
+            : (baja.juegoNumero ? `Grupo ${baja.juegoNumero}` : 'Paquete / Bien'),
           motivo: baja.motivo || '',
           reemplazo: [
             baja.reemplazoBienCodigo ? `Nuevo ID: ${baja.reemplazoBienCodigo}` : '',
@@ -201,6 +307,98 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
     }
   });
 
+  sheet.views = [{ state: 'frozen', ySplit: 4 }];
+  autoFitExcelSheet(sheet, 4, 5, {
+    1: { min: 15, max: 20 },
+    2: { min: 24, max: 38 },
+    8: { min: 10, max: 14 },
+    9: { min: 10, max: 14 },
+    15: { min: 22, max: 45 },
+    16: { min: 36, max: 72 },
+    17: { min: 18, max: 22 },
+    18: { min: 18, max: 36 }
+  });
+
+  if (groupDetailRows.length > 0) {
+    const groupSheet = workbook.addWorksheet('Desglose por Grupo');
+    groupSheet.columns = [
+      { key: 'codigoBien', width: 16 },
+      { key: 'paquete', width: 26 },
+      { key: 'ubicacion', width: 26 },
+      { key: 'grupoLabel', width: 12 },
+      { key: 'piezaNum', width: 8 },
+      { key: 'piezaNombre', width: 24 },
+      { key: 'codigoPieza', width: 22 },
+      { key: 'marca', width: 16 },
+      { key: 'modelo', width: 20 },
+      { key: 'serie', width: 22 },
+      { key: 'estado', width: 16 },
+      { key: 'notas', width: 36 }
+    ];
+
+    const ghRow = groupSheet.getRow(1);
+    ghRow.values = [
+      'CÓDIGO BIEN',
+      'PAQUETE / GRUPO',
+      'UBICACIÓN',
+      'GRUPO',
+      '#',
+      'PIEZA',
+      'CÓDIGO PIEZA',
+      'MARCA',
+      'MODELO',
+      'NO. SERIE',
+      'ESTADO',
+      'NOTAS PIEZA'
+    ];
+    ghRow.height = 24;
+    ghRow.eachCell((cell) => {
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = thinBorder;
+    });
+
+    groupDetailRows.forEach((item, idx) => {
+      const r = groupSheet.getRow(2 + idx);
+      r.values = [
+        item.codigoBien,
+        item.paquete,
+        item.ubicacion,
+        item.grupoLabel,
+        item.piezaNum,
+        item.piezaNombre,
+        item.codigoPieza,
+        item.marca,
+        item.modelo,
+        item.serie,
+        item.estado,
+        item.notas
+      ];
+      r.eachCell({ includeEmpty: true }, (cell, colNum) => {
+        cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
+        cell.border = thinBorder;
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: [1, 4, 5, 7, 11].includes(colNum) ? 'center' : 'left',
+          wrapText: true
+        };
+        if ([1, 7, 10].includes(colNum)) {
+          cell.numFmt = '@';
+        }
+        if (idx % 2 === 1) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+        }
+      });
+    });
+
+    groupSheet.views = [{ state: 'frozen', ySplit: 1 }];
+    autoFitExcelSheet(groupSheet, 1, 2, {
+      5: { min: 6, max: 8 },
+      12: { min: 24, max: 52 }
+    });
+  }
+
   if (allBajasRows.length > 0) {
     const bajaSheet = workbook.addWorksheet('Historial de Bajas');
     bajaSheet.columns = [
@@ -213,7 +411,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
       { key: 'pieza', width: 24 },
       { key: 'motivo', width: 34 },
       { key: 'reemplazo', width: 30 },
-      { key: 'usuario', width: 18 }
+      { key: 'usuario', width: 20 }
     ];
 
     const hRow = bajaSheet.getRow(1);
@@ -224,7 +422,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
       'FECHA BAJA',
       'ACCIÓN',
       'CANTIDAD',
-      'PIEZA / UNIDAD',
+      'PIEZA / GRUPO',
       'MOTIVO OBLIGATORIO',
       'DATOS REEMPLAZO',
       'USUARIO'
@@ -251,12 +449,23 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
         item.reemplazo,
         item.usuario
       ];
-      r.height = 22;
-      r.eachCell({ includeEmpty: true }, (cell) => {
+      r.eachCell({ includeEmpty: true }, (cell, colNum) => {
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
         cell.border = thinBorder;
-        cell.alignment = { vertical: 'middle', wrapText: true };
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: [1, 4, 5, 6].includes(colNum) ? 'center' : 'left',
+          wrapText: true
+        };
       });
+    });
+
+    bajaSheet.views = [{ state: 'frozen', ySplit: 1 }];
+    autoFitExcelSheet(bajaSheet, 1, 2, {
+      6: { min: 10, max: 14 },
+      8: { min: 26, max: 50 },
+      9: { min: 24, max: 48 },
+      10: { min: 18, max: 36 }
     });
   }
 
@@ -364,7 +573,7 @@ export async function exportActivosPdf(bienes = [], filtersMeta = {}) {
           b.nombre || '',
           formatDateShort(bj.fechaBaja),
           getBajaTypeLabel(bj.tipoBaja),
-          `${bj.cantidadAfectada || 1}${bj.componenteNombre ? ` (${bj.componenteNombre})` : ''}`,
+          `${bj.cantidadAfectada || 1}${bj.componenteNombre ? ` (${bj.componenteNombre}${bj.juegoNumero ? ` • Grupo ${bj.juegoNumero}` : ''})` : ''}`,
           bj.motivo || '',
           bj.usuarioBajaNombre || bj.usuarioBaja || ''
         ]);
@@ -458,52 +667,52 @@ export function buildAssetLabels(asset, options = {}) {
   const labels = [];
 
   if (mode === 'general_unidades' || asset.tipoRegistro !== 'grupo' || !Array.isArray(asset.componentes) || asset.componentes.length === 0) {
+    const isGroupType = asset.tipoRegistro === 'grupo';
     for (let u = 1; u <= totalUnits; u++) {
-      const unitTag = totalUnits > 1 ? `${u}/${totalUnits}` : '';
       const barcode = totalUnits > 1 ? `${baseCode}-U${u}` : baseCode;
+      const unitPrefix = totalUnits > 1 ? (isGroupType ? `[Grupo ${u}]` : `[${u}]`) : '';
       labels.push({
         id: barcode,
         barcode,
-        titleLine: formatTechLine(asset, asset.nombre, unitTag ? `[${unitTag}]` : ''),
+        titleLine: formatTechLine(asset, asset.nombre, unitPrefix),
         observations: asset.observaciones || '',
         locationShort: locShort,
-        badgeLabel: unitTag ? `Bien ${unitTag}` : ''
+        badgeLabel: totalUnits > 1 ? (isGroupType ? `Grupo ${u}` : `Bien #${u}`) : ''
       });
     }
     return labels;
   }
 
-  const allComponents = asset.componentes;
-  const targetComponents =
-    mode === 'grupo_seleccion' && Array.isArray(selectedComponentIds) && selectedComponentIds.length > 0
-      ? allComponents.filter(c => selectedComponentIds.includes(c.id))
-      : allComponents;
-
   for (let u = 1; u <= totalUnits; u++) {
-    const unitTag = totalUnits > 1 ? `${u}/${totalUnits}` : '1/1';
+    const unitComps = getAssetUnitComponents(asset, u);
+    const selectedForUnit =
+      mode === 'grupo_seleccion' && Array.isArray(selectedComponentIds) && selectedComponentIds.length > 0
+        ? unitComps.filter(uc => selectedComponentIds.includes(uc.id))
+        : unitComps;
+
     if (includeGeneralPerUnit) {
       const genCode = totalUnits > 1 ? `${baseCode}-U${u}` : baseCode;
       labels.push({
         id: genCode,
         barcode: genCode,
-        titleLine: formatTechLine(asset, asset.nombre, `[${unitTag} GRAL]`),
+        titleLine: formatTechLine(asset, asset.nombre, `[Grupo ${u} GRAL]`),
         observations: asset.observaciones || '',
         locationShort: locShort,
-        badgeLabel: `Paquete ${unitTag}`
+        badgeLabel: `Grupo ${u}`
       });
     }
 
-    targetComponents.forEach((comp) => {
-      const compIdx = allComponents.findIndex(c => c.id === comp.id) + 1;
+    selectedForUnit.forEach((unitComp) => {
+      const compIdx = unitComps.findIndex(uc => uc.id === unitComp.id) + 1;
       const barcode = `${baseCode}-U${u}-C${compIdx}`;
-      const pieceHeader = `[${unitTag} • ${comp.nombre}]`;
+      const pieceHeader = `[Grupo ${u} • ${unitComp.nombre}]`;
       labels.push({
         id: barcode,
         barcode,
-        titleLine: formatTechLine(comp, comp.nombre, pieceHeader),
-        observations: comp.observaciones || asset.observaciones || '',
+        titleLine: formatTechLine(unitComp, unitComp.nombre, pieceHeader),
+        observations: unitComp.observaciones || asset.observaciones || '',
         locationShort: locShort,
-        badgeLabel: `${unitTag} · ${compIdx}. ${comp.nombre}`
+        badgeLabel: `Grupo ${u} · ${compIdx}. ${unitComp.nombre}`
       });
     });
   }
@@ -662,9 +871,15 @@ export async function exportAssetLabelsPdf(labels = [], options = {}) {
   const blob = doc.output('blob');
   const stamp = new Date().toISOString().slice(0, 10);
   const safeMode = layoutMode === 'rollo' ? `${widthMm}x${heightMm}mm` : layoutMode.toUpperCase();
+  const fileName = `Etiquetas_Activos_${safeMode}_${stamp}.pdf`;
+
+  if (options.action === 'download') {
+    return downloadBlobFile({ blob, fileName });
+  }
+
   return shareOrDownloadFile({
     blob,
-    fileName: `Etiquetas_Activos_${safeMode}_${stamp}.pdf`,
+    fileName,
     title: 'Etiquetas de Inventario de Activos'
   });
 }

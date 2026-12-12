@@ -587,6 +587,10 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
   const executeSendOrder = async () => {
     if (isSendingRef.current) return;
     isSendingRef.current = true;
+    if (obsSaveDebounceRef.current) {
+      clearTimeout(obsSaveDebounceRef.current);
+      obsSaveDebounceRef.current = null;
+    }
     setIsSending(true);
     try {
       const targetSedeMatch = sedesList.find(s => s.id === selectedDestSedeId || normalizeStr(s.nombre) === normalizeStr(selectedDestSede));

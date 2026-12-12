@@ -15,7 +15,7 @@ export const DashboardScreen = React.memo(function DashboardScreen({ currentUser
   const isRootAdmin = currentUser?.username?.toLowerCase() === 'administrador';
   const isAdminRole = isRootAdmin || currentUser?.roles?.includes('admin');
   const hasMaterial = currentUser?.roles?.includes('material') || isAdminRole;
-  const hasActivos = currentUser?.roles?.includes('activos') || isAdminRole;
+  const hasActivos = currentUser?.roles?.includes('activos') || isRootAdmin;
   const hasCatalog = currentUser?.roles?.includes('catalogo') || isAdminRole;
 
   useEffect(() => {

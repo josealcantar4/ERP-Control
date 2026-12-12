@@ -11,6 +11,7 @@ import {
   SlidersHorizontal,
   Tag,
   Layers,
+  Bookmark,
   ScanBarcode,
   FileSpreadsheet,
   FileText,
@@ -36,6 +37,7 @@ import { AssetTagsModal } from './AssetTagsModal';
 import { AssetSubareasModal } from './AssetSubareasModal';
 import { AssetBajaModal } from './AssetBajaModal';
 import { AssetLabelsModal } from './AssetLabelsModal';
+import { AssetPlantillasModal } from './AssetPlantillasModal';
 import { AssetDetailModal } from './AssetDetailModal';
 import { AssetBarcodeScannerModal } from './AssetBarcodeScannerModal';
 import { AssetFiltersPopover } from './AssetFiltersPopover';
@@ -58,6 +60,7 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
   const [bienes, setBienes] = useState(() => activosService.getLocalBienes(currentUser));
   const [etiquetas, setEtiquetas] = useState(() => activosService.getLocalEtiquetas());
   const [subareas, setSubareas] = useState(() => activosService.getLocalSubareas(currentUser));
+  const [plantillas, setPlantillas] = useState(() => activosService.getLocalPlantillas());
   const [sedesList, setSedesList] = useState([]);
   const [areasList, setAreasList] = useState([]);
 
@@ -76,12 +79,15 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
   const [editingAsset, setEditingAsset] = useState(null);
   const [isTagsOpen, setIsTagsOpen] = useState(false);
   const [isSubareasOpen, setIsSubareasOpen] = useState(false);
+  const [isPlantillasOpen, setIsPlantillasOpen] = useState(false);
+  const [plantillaPrefill, setPlantillaPrefill] = useState(null);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [bajaTarget, setBajaTarget] = useState(null);
   const [labelsTarget, setLabelsTarget] = useState(null);
-  const [detailState, setDetailState] = useState({ asset: null, scanHint: null });
+  const [detailState, setDetailState] = useState({ asset: null, scanHint: null, scanMatch: null });
   const [isExporting, setIsExporting] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState(() => activosService.getPendingSyncCount());
 
   const handleSwitchTab = (newTab) => {
     if (newTab === activeTab) return;
@@ -116,6 +122,8 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
     const unsubBienes = activosService.subscribeBienes(setBienes, activeUser);
     const unsubEtiq = activosService.subscribeEtiquetas(setEtiquetas);
     const unsubSub = activosService.subscribeSubareas(setSubareas, activeUser);
+    const unsubPlantillas = activosService.subscribePlantillas(setPlantillas);
+    const unsubPending = activosService.subscribePendingSync(setPendingSyncCount);
     const unsubSedes = organizationService.subscribeSedes(setSedesList);
     const unsubAreas = organizationService.subscribeAreas(setAreasList);
 
@@ -123,6 +131,8 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
       if (typeof unsubBienes === 'function') unsubBienes();
       if (typeof unsubEtiq === 'function') unsubEtiq();
       if (typeof unsubSub === 'function') unsubSub();
+      if (typeof unsubPlantillas === 'function') unsubPlantillas();
+      if (typeof unsubPending === 'function') unsubPending();
       if (typeof unsubSedes === 'function') unsubSedes();
       if (typeof unsubAreas === 'function') unsubAreas();
     };
@@ -181,6 +191,13 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
           b.observaciones,
           ...(Array.isArray(b.componentes)
             ? b.componentes.flatMap(c => [c.nombre, c.marca, c.modelo, c.numeroSerie, c.codigoComponente, c.observaciones])
+            : []),
+          ...(Array.isArray(b.unidadesDetalle)
+            ? b.unidadesDetalle.flatMap(u =>
+                Array.isArray(u?.componentes)
+                  ? u.componentes.flatMap(c => [c.nombre, c.marca, c.modelo, c.numeroSerie, c.codigoComponente, c.observaciones])
+                  : []
+              )
             : [])
         ]
           .filter(Boolean)
@@ -412,6 +429,11 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {isAdmin ? 'Vista global (Todas las sedes)' : `Sede asignada: ${currentUser?.sede || 'Sin sede'}`}
+            {pendingSyncCount > 0 && (
+              <span className="ml-2 text-amber-600 dark:text-amber-400 font-semibold">
+                • {pendingSyncCount} {pendingSyncCount === 1 ? 'cambio en cola por sincronizar' : 'cambios en cola por sincronizar'}
+              </span>
+            )}
           </p>
         </div>
 
@@ -431,6 +453,14 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
           >
             <Layers className="w-3.5 h-3.5 text-slate-500" />
             <span>Sub-áreas</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => { setPlantillaPrefill(null); setIsPlantillasOpen(true); }}
+            className="px-3.5 py-2 rounded-full bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-1.5 shadow-2xs cursor-pointer"
+          >
+            <Bookmark className="w-3.5 h-3.5 text-slate-500" />
+            <span>Plantillas</span>
           </button>
           <button
             type="button"
@@ -740,7 +770,20 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
         areasList={areasList}
         etiquetas={etiquetas}
         subareas={subareas}
+        plantillas={plantillas}
+        onOpenPlantillas={(prefill) => {
+          setPlantillaPrefill(prefill || null);
+          setIsPlantillasOpen(true);
+        }}
         currentUser={currentUser}
+      />
+
+      <AssetPlantillasModal
+        isOpen={isPlantillasOpen}
+        onClose={() => { setIsPlantillasOpen(false); setPlantillaPrefill(null); }}
+        plantillas={plantillas}
+        currentUser={currentUser}
+        prefill={plantillaPrefill}
       />
 
       <AssetTagsModal
@@ -774,21 +817,22 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
 
       <AssetDetailModal
         isOpen={Boolean(detailState.asset)}
-        onClose={() => setDetailState({ asset: null, scanHint: null })}
+        onClose={() => setDetailState({ asset: null, scanHint: null, scanMatch: null })}
         asset={detailState.asset}
         scanHint={detailState.scanHint}
+        scanMatch={detailState.scanMatch}
         currentUser={currentUser}
         onEdit={(asset) => {
-          setDetailState({ asset: null, scanHint: null });
+          setDetailState({ asset: null, scanHint: null, scanMatch: null });
           setEditingAsset(asset);
           setIsFormOpen(true);
         }}
         onLabels={(asset) => {
-          setDetailState({ asset: null, scanHint: null });
+          setDetailState({ asset: null, scanHint: null, scanMatch: null });
           setLabelsTarget(asset);
         }}
         onBaja={(asset) => {
-          setDetailState({ asset: null, scanHint: null });
+          setDetailState({ asset: null, scanHint: null, scanMatch: null });
           setBajaTarget(asset);
         }}
       />
@@ -800,11 +844,17 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
         onAssetMatched={(match, rawCode) => {
           setIsScannerOpen(false);
           const hintParts = [rawCode];
-          if (match.unitIndex) hintParts.push(`Unidad ${match.unitIndex}`);
+          if (match.unitIndex) hintParts.push(`Grupo ${match.unitIndex}`);
           if (match.component?.nombre) hintParts.push(`Pieza: ${match.component.nombre}`);
           setDetailState({
             asset: match.asset,
-            scanHint: hintParts.join(' • ')
+            scanHint: hintParts.join(' • '),
+            scanMatch: {
+              rawCode: String(rawCode || '').trim(),
+              unitIndex: match.unitIndex || null,
+              componentId: match.component?.id || null,
+              componentNombre: match.component?.nombre || null
+            }
           });
         }}
       />

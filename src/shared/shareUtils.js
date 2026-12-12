@@ -85,6 +85,24 @@ function getPocaHeaderMeta(solicitud) {
   return { folio, safeFolio, lugarSurtio, fechaStr };
 }
 
+export function downloadBlobFile({ blob, fileName }) {
+  if (!blob || !fileName) return { status: 'error' };
+  if (typeof document !== 'undefined' && typeof URL !== 'undefined') {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      return { status: 'downloaded' };
+    } catch (_) {}
+  }
+  return { status: 'error' };
+}
+
 export async function shareOrDownloadFile({ blob, fileName, title = 'ERP Control' }) {
   if (!blob || !fileName) return { status: 'error' };
 
@@ -106,21 +124,7 @@ export async function shareOrDownloadFile({ blob, fileName, title = 'ERP Control
     }
   }
 
-  if (typeof document !== 'undefined' && typeof URL !== 'undefined') {
-    try {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
-      return { status: 'downloaded' };
-    } catch (_) {}
-  }
-
-  return { status: 'error' };
+  return downloadBlobFile({ blob, fileName });
 }
 
 export async function sharePocaExistenciaExcel(items = [], solicitud = null) {

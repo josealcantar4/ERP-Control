@@ -7,7 +7,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { X, MapPin, Check, ArrowRight } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
-import { activosService, normalizeAssetStr } from './activosService';
+import { FloatingInput } from '../../shared';
+import { activosService, isAssetAdmin, normalizeAssetStr } from './activosService';
 
 export function AssetLocationModal({
   isOpen,
@@ -20,6 +21,7 @@ export function AssetLocationModal({
   onConfirmLocation
 }) {
   const { shouldRender, isClosing } = useModalAnimation({ isOpen, onClose });
+  const isAdmin = isAssetAdmin(currentUser);
 
   const [sede, setSede] = useState('');
   const [area, setArea] = useState('');
@@ -60,7 +62,7 @@ export function AssetLocationModal({
     });
   }, [subareas, sede, area]);
 
-  if (!shouldRender) return null;
+  if (!shouldRender || !isAdmin) return null;
 
   const handleCreateQuickSubarea = async () => {
     if (!quickNewSubarea.trim()) {
@@ -214,19 +216,18 @@ export function AssetLocationModal({
                 </button>
               </div>
               {isAddingSubarea ? (
-                <div className="flex gap-2">
-                  <input
-                    type="text"
+                <div className="flex items-center gap-2 pt-1">
+                  <FloatingInput
+                    label="Nueva sub-área"
                     value={quickNewSubarea}
                     onChange={(e) => setQuickNewSubarea(e.target.value)}
                     placeholder="Ej. Caja 1, Mostrador..."
                     maxLength={50}
-                    className="flex-1 min-w-0 bg-white dark:bg-slate-900 border border-blue-400 rounded-2xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none"
                   />
                   <button
                     type="button"
                     onClick={handleCreateQuickSubarea}
-                    className="px-3.5 py-2 rounded-2xl bg-blue-600 text-white text-xs font-semibold cursor-pointer"
+                    className="px-3.5 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer shrink-0 transition-colors"
                     title="Guardar sub-área"
                   >
                     <Check className="w-4 h-4" />

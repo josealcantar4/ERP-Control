@@ -5,11 +5,11 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Printer, Check, Loader2, Tag } from 'lucide-react';
+import { X, Printer, Check, Loader2, Tag, Download, Share2 } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
 import { buildAssetLabels, exportAssetLabelsPdf } from './activosExportUtils';
 import { getCode128BarRuns } from './code128Utils';
-import { playSuccessSound } from '../../shared';
+import { playSuccessSound, FloatingInput } from '../../shared';
 
 function LabelSvgPreview({ label, widthMm, heightMm }) {
   if (!label) return null;
@@ -75,7 +75,7 @@ export function AssetLabelsModal({ isOpen, onClose, asset = null }) {
   const [layoutMode, setLayoutMode] = useState('carta');
   const [widthMm, setWidthMm] = useState('60');
   const [heightMm, setHeightMm] = useState('15');
-  const [isGenerating, setIsGenerating] = useState(false);
+  const [busyAction, setBusyAction] = useState(null); // null | 'download' | 'share'
   const [errorMsg, setErrorMsg] = useState('');
 
   const isGroup = asset?.tipoRegistro === 'grupo' && Array.isArray(asset?.componentes) && asset.componentes.length > 0;
@@ -118,24 +118,27 @@ export function AssetLabelsModal({ isOpen, onClose, asset = null }) {
     ));
   };
 
-  const handleExport = async () => {
-    if (isGenerating || labelsToPrint.length === 0) return;
+  const handleExport = async (action = 'download') => {
+    if (busyAction || labelsToPrint.length === 0) return;
     setErrorMsg('');
-    setIsGenerating(true);
+    setBusyAction(action);
     try {
       const w = Math.max(25, Math.min(180, Number(widthMm) || 60));
       const h = Math.max(12, Math.min(100, Number(heightMm) || 15));
-      await exportAssetLabelsPdf(labelsToPrint, {
+      const res = await exportAssetLabelsPdf(labelsToPrint, {
         widthMm: w,
         heightMm: h,
-        layoutMode
+        layoutMode,
+        action
       });
-      playSuccessSound();
-      onClose();
+      if (res?.status !== 'cancelled') {
+        playSuccessSound();
+        onClose();
+      }
     } catch (err) {
       setErrorMsg(err.message || 'No se pudo generar el PDF de etiquetas.');
     } finally {
-      setIsGenerating(false);
+      setBusyAction(null);
     }
   };
 
@@ -211,8 +214,12 @@ export function AssetLabelsModal({ isOpen, onClose, asset = null }) {
                       : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
                   }`}
                 >
-                  <span className="text-xs font-bold block">1 por cada unidad ({activeUnits})</span>
-                  <span className="text-[10px] opacity-75">Numeradas 1/{activeUnits} a {activeUnits}/{activeUnits}</span>
+                  <span className="text-xs font-bold block">
+                    {isGroup ? `1 por cada grupo (${activeUnits})` : `1 por cada unidad (${activeUnits})`}
+                  </span>
+                  <span className="text-[10px] opacity-75">
+                    {isGroup ? `Grupo 1 a Grupo ${activeUnits}` : `Numeradas 1, 2, 3... (hasta ${activeUnits})`}
+                  </span>
                 </button>
               )}
 
@@ -229,7 +236,7 @@ export function AssetLabelsModal({ isOpen, onClose, asset = null }) {
                   >
                     <span className="text-xs font-bold block">Grupo completo por pieza</span>
                     <span className="text-[10px] opacity-75">
-                      {activeUnits} juegos × {asset.componentes.length} piezas
+                      {activeUnits} {activeUnits === 1 ? 'grupo' : 'grupos'} × {asset.componentes.length} piezas
                     </span>
                   </button>
 
@@ -259,7 +266,7 @@ export function AssetLabelsModal({ isOpen, onClose, asset = null }) {
                   onChange={(e) => setIncludeGeneralPerUnit(e.target.checked)}
                   className="w-4 h-4 rounded border-slate-300 text-blue-600"
                 />
-                <span>Incluir también etiqueta general por cada juego (1/{activeUnits} GRAL)</span>
+                <span>Incluir también etiqueta general por cada grupo (Grupo 1 GRAL)</span>
               </label>
 
               {printMode === 'grupo_seleccion' && (
@@ -288,43 +295,35 @@ export function AssetLabelsModal({ isOpen, onClose, asset = null }) {
           )}
 
           {/* Medidas editables y formato de hoja/rollo */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <div>
-              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1">
-                Ancho (mm)
-              </label>
-              <input
-                type="number"
-                min={25}
-                max={180}
-                value={widthMm}
-                onChange={(e) => setWidthMm(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 dark:text-white"
-              />
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 items-center">
+            <FloatingInput
+              type="number"
+              min={25}
+              max={180}
+              label="Ancho (mm)"
+              value={widthMm}
+              onChange={(e) => setWidthMm(e.target.value)}
+              className="font-mono font-bold"
+            />
 
-            <div>
-              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1">
-                Alto (mm)
-              </label>
-              <input
-                type="number"
-                min={12}
-                max={100}
-                value={heightMm}
-                onChange={(e) => setHeightMm(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 dark:text-white"
-              />
-            </div>
+            <FloatingInput
+              type="number"
+              min={12}
+              max={100}
+              label="Alto (mm)"
+              value={heightMm}
+              onChange={(e) => setHeightMm(e.target.value)}
+              className="font-mono font-bold"
+            />
 
-            <div>
-              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400 block mb-1">
+            <div className="relative">
+              <span className="absolute top-0 left-3 -translate-y-1/2 bg-white dark:bg-slate-900 px-1.5 text-[10px] font-bold text-slate-600 dark:text-slate-400 rounded-md z-10 pointer-events-none select-none">
                 Formato de impresión
-              </label>
+              </span>
               <select
                 value={layoutMode}
                 onChange={(e) => setLayoutMode(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs text-slate-900 dark:text-white"
+                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-2 focus:border-blue-500 rounded-2xl px-3.5 py-3 text-xs text-slate-900 dark:text-white outline-none transition-all duration-200"
               >
                 <option value="carta">Hoja Carta (cuadrícula)</option>
                 <option value="a4">Hoja A4 (cuadrícula)</option>
@@ -340,28 +339,30 @@ export function AssetLabelsModal({ isOpen, onClose, asset = null }) {
             heightMm={Number(heightMm) || 15}
           />
 
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2.5">
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
             <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
               <Tag className="w-3.5 h-3.5 text-slate-400" />
               <span>Total a generar: <strong>{labelsToPrint.length}</strong> etiqueta(s)</span>
             </span>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 ml-auto">
               <button
                 type="button"
-                onClick={onClose}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                onClick={() => handleExport('share')}
+                disabled={Boolean(busyAction) || labelsToPrint.length === 0}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer"
               >
-                Cerrar
+                {busyAction === 'share' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Share2 className="w-3.5 h-3.5" />}
+                <span>Compartir</span>
               </button>
               <button
                 type="button"
-                onClick={handleExport}
-                disabled={isGenerating || labelsToPrint.length === 0}
-                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                onClick={() => handleExport('download')}
+                disabled={Boolean(busyAction) || labelsToPrint.length === 0}
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm cursor-pointer"
               >
-                {isGenerating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Printer className="w-3.5 h-3.5" />}
-                <span>Exportar PDF</span>
+                {busyAction === 'download' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                <span>Descargar PDF</span>
               </button>
             </div>
           </div>

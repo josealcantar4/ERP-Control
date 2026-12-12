@@ -8,7 +8,7 @@ import { createPortal } from 'react-dom';
 import { X, Tag, Plus, Edit2, Trash2, Check, Loader2, Lock } from 'lucide-react';
 import { useModalAnimation } from '../../hooks';
 import { activosService, canUserManageTag } from './activosService';
-import { playSuccessSound } from '../../shared';
+import { playSuccessSound, FloatingInput } from '../../shared';
 
 export function AssetTagsModal({ isOpen, onClose, etiquetas = [], currentUser }) {
   const { shouldRender, isClosing } = useModalAnimation({ isOpen, onClose });
@@ -100,19 +100,18 @@ export function AssetTagsModal({ isOpen, onClose, etiquetas = [], currentUser })
         </div>
 
         <div className="p-5 space-y-4 overflow-y-auto">
-          <form onSubmit={handleCreate} className="flex gap-2">
-            <input
-              type="text"
+          <form onSubmit={handleCreate} className="flex items-center gap-2 pt-1">
+            <FloatingInput
+              label="Nueva etiqueta o categoría"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="Ej. Informático, Papelería, Gestión..."
               maxLength={40}
-              className="flex-1 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
             />
             <button
               type="submit"
               disabled={!newName.trim() || isSaving}
-              className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
               {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
               <span>Agregar</span>
@@ -136,12 +135,12 @@ export function AssetTagsModal({ isOpen, onClose, etiquetas = [], currentUser })
                   className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900"
                 >
                   {isEditing ? (
-                    <div className="flex-1 flex items-center gap-2">
-                      <input
-                        type="text"
+                    <div className="flex-1 flex items-center gap-2 pt-1">
+                      <FloatingInput
+                        label="Nombre de etiqueta"
                         value={editingName}
                         onChange={(e) => setEditingName(e.target.value)}
-                        className="flex-1 bg-slate-50 dark:bg-slate-800 border border-blue-400 rounded-lg px-2.5 py-1 text-xs text-slate-900 dark:text-white focus:outline-none"
+                        maxLength={40}
                         autoFocus
                       />
                       <button

@@ -252,6 +252,7 @@ export function AssetPlantillasModal({
               <FloatingInput
                 label="Nombre de la plantilla"
                 required
+                suppressAutofillBar
                 value={nombre}
                 onChange={(e) => setNombre(e.target.value)}
                 placeholder="Ej. Punto de Venta, Kit Cámaras, Estación..."
@@ -287,6 +288,7 @@ export function AssetPlantillasModal({
                       <FloatingInput
                         label="Nombre de la pieza"
                         required
+                        suppressAutofillBar
                         value={comp.nombre}
                         onChange={(e) => handleUpdatePiece(idx, 'nombre', e.target.value)}
                         placeholder="Ej. PC AIO, Teclado, Monitor..."
@@ -304,18 +306,21 @@ export function AssetPlantillasModal({
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pl-7">
                       <FloatingInput
                         label="Marca (opc.)"
+                        suppressAutofillBar
                         value={comp.marca || ''}
                         onChange={(e) => handleUpdatePiece(idx, 'marca', e.target.value)}
                         placeholder="Ej. HP"
                       />
                       <FloatingInput
                         label="Modelo (opc.)"
+                        suppressAutofillBar
                         value={comp.modelo || ''}
                         onChange={(e) => handleUpdatePiece(idx, 'modelo', e.target.value)}
                         placeholder="Modelo"
                       />
                       <FloatingInput
                         label="Serie (opc.)"
+                        suppressAutofillBar
                         value={comp.numeroSerie || ''}
                         onChange={(e) => handleUpdatePiece(idx, 'numeroSerie', e.target.value)}
                         placeholder="Serie"
@@ -326,6 +331,7 @@ export function AssetPlantillasModal({
                       <FloatingInput
                         label="Notas (opc.)"
                         multiline
+                        suppressAutofillBar
                         rows={2}
                         value={comp.observaciones || ''}
                         onChange={(e) => handleUpdatePiece(idx, 'observaciones', e.target.value)}

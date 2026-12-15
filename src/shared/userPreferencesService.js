@@ -98,6 +98,26 @@ export const userPreferencesService = {
     return merged;
   },
 
+  syncPreferencesFromUserData(user, data, onUpdate) {
+    if (!user) return;
+    const username = (user.username || user.id || '').toLowerCase();
+    const local = this.getLocalPreferences(username);
+    if (data?.preferencias) {
+      const remote = {
+        theme: data.preferencias.theme || local.theme,
+        sounds: {
+          ...DEFAULT_PREFERENCES.sounds,
+          ...(data.preferencias.sounds || {})
+        }
+      };
+      try {
+        localStorage.setItem(`erp_user_prefs_${username}`, JSON.stringify(remote));
+      } catch (_) {}
+      this.applyPreferences(remote);
+      if (typeof onUpdate === 'function') onUpdate(remote);
+    }
+  },
+
   subscribeUserPreferences(user, onUpdate) {
     if (activeUnsubscribe) {
       activeUnsubscribe();

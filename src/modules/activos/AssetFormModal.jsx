@@ -3,7 +3,7 @@
  * con botones -/+ de cantidad, etiqueta obligatoria sin preselección, registro continuo y soporte offline.
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import {
   X,
@@ -166,7 +166,111 @@ export function AssetFormModal({
   const [showBlankPiecesConfirm, setShowBlankPiecesConfirm] = useState({ isOpen: false, count: 0 });
   const [showAddPieceScopeConfirm, setShowAddPieceScopeConfirm] = useState(false);
   const initialUnidadesJsonRef = useRef('[]');
+  const lastSavedLocationRef = useRef({ area: '', subarea: '' });
+  const rememberedUserLocationRef = useRef({ key: '', area: '', subarea: '' });
   const formRef = useRef(null);
+  const lastFocusedFieldRef = useRef({ el: null, ts: 0 });
+  const focusCenterTimersRef = useRef([]);
+
+  const clearFocusCenterTimers = useCallback(() => {
+    focusCenterTimersRef.current.forEach((id) => clearTimeout(id));
+    focusCenterTimersRef.current = [];
+  }, []);
+
+  const centerFieldInViewport = useCallback((rawTarget) => {
+    const container = formRef.current;
+    if (!container || !rawTarget || !container.contains(rawTarget)) return;
+
+    const fieldEl = rawTarget.closest?.('[data-floating-field="true"]') || rawTarget;
+    const containerRect = container.getBoundingClientRect();
+    const fieldRect = fieldEl.getBoundingClientRect();
+    if (containerRect.height <= 0 || fieldRect.height <= 0) return;
+
+    const stickyEl = container.querySelector('[data-activos-sticky-header="true"]');
+    const groupWrapperEl = container.querySelector('[data-activos-group-wrapper="true"]');
+    const isInsideGroupBody = Boolean(fieldEl.closest?.('[data-activos-group-body="true"]'));
+
+    const visibleBottom = containerRect.bottom;
+    let visibleTop = containerRect.top;
+
+    if (stickyEl && isInsideGroupBody) {
+      const stickyStyle = typeof window !== 'undefined' ? window.getComputedStyle(stickyEl) : null;
+      const topCssPx = stickyStyle ? (parseFloat(stickyStyle.top) || 0) : 0;
+      const pinnedStickyHeight = Math.max(0, stickyEl.offsetHeight + topCssPx);
+      visibleTop = containerRect.top + pinnedStickyHeight;
+    }
+
+    const safeVisibleTop = Math.min(visibleBottom - 20, visibleTop);
+    const targetCenter = (safeVisibleTop + visibleBottom) / 2;
+    const fieldCenter = (fieldRect.top + fieldRect.bottom) / 2;
+    let desiredScrollTop = container.scrollTop + (fieldCenter - targetCenter);
+
+    if (stickyEl && isInsideGroupBody) {
+      const containerStyle = typeof window !== 'undefined' ? window.getComputedStyle(container) : null;
+      const padTop = containerStyle ? (parseFloat(containerStyle.paddingTop) || 0) : 0;
+      const restStickyOffset = groupWrapperEl ? Math.max(0, groupWrapperEl.offsetTop - padTop) : 0;
+      if (desiredScrollTop < restStickyOffset) {
+        const unpinnedCenter = (containerRect.top + visibleBottom) / 2;
+        desiredScrollTop = container.scrollTop + (fieldCenter - unpinnedCenter);
+      }
+    }
+
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    const clampedTarget = Math.max(0, Math.min(maxScroll, desiredScrollTop));
+
+    if (Math.abs(clampedTarget - container.scrollTop) > 2) {
+      container.scrollTo({ top: clampedTarget, behavior: 'smooth' });
+    }
+  }, []);
+
+  const handleFormFocusCapture = useCallback((e) => {
+    const target = e.target;
+    if (!target || !target.tagName) return;
+    const tag = target.tagName.toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
+    if (tag === 'INPUT' && (target.type === 'checkbox' || target.type === 'radio' || target.type === 'button' || target.type === 'submit')) {
+      return;
+    }
+
+    lastFocusedFieldRef.current = { el: target, ts: Date.now() };
+    clearFocusCenterTimers();
+
+    // Esperar a que termine cualquier salto nativo de enfoque antes de animar el centrado suave
+    const t1 = setTimeout(() => {
+      if (document.activeElement === target) {
+        centerFieldInViewport(target);
+      }
+    }, 60);
+    const t2 = setTimeout(() => {
+      if (document.activeElement === target) {
+        centerFieldInViewport(target);
+      }
+    }, 300);
+    focusCenterTimersRef.current.push(t1, t2);
+  }, [centerFieldInViewport, clearFocusCenterTimers]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      clearFocusCenterTimers();
+      return;
+    }
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (!vv) return;
+
+    const handleViewportResize = () => {
+      const container = formRef.current;
+      const active = document.activeElement;
+      if (!container || !active || !container.contains(active)) return;
+      if (Date.now() - lastFocusedFieldRef.current.ts > 900) return;
+      requestAnimationFrame(() => centerFieldInViewport(active));
+    };
+
+    vv.addEventListener('resize', handleViewportResize);
+    return () => {
+      vv.removeEventListener('resize', handleViewportResize);
+      clearFocusCenterTimers();
+    };
+  }, [isOpen, centerFieldInViewport, clearFocusCenterTimers]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -184,8 +288,11 @@ export function AssetFormModal({
       setNombre(editingAsset.nombre || '');
       setEtiquetaId(editingAsset.etiquetaId || '');
       setSede(editingAsset.sede || currentUser?.sede || '');
-      setArea(editingAsset.area || '');
-      setSubarea(editingAsset.subarea || '');
+      const editArea = editingAsset.area || '';
+      const editSubarea = editingAsset.subarea || '';
+      setArea(editArea);
+      setSubarea(editSubarea);
+      lastSavedLocationRef.current = { area: editArea, subarea: editSubarea };
       setCantidadInicial(String(editingAsset.cantidadInicial || 1));
       setCondicionUso(editingAsset.condicionUso || 'Instalado');
       setMarca(editingAsset.marca || '');
@@ -199,9 +306,25 @@ export function AssetFormModal({
       setTipoRegistro('individual');
       setNombre('');
       setEtiquetaId('');
-      setSede(isAdmin ? (presetLocation?.sede || currentUser?.sede || sedesList[0]?.nombre || '') : (currentUser?.sede || ''));
-      setArea(isAdmin ? (presetLocation?.area || '') : (currentUser?.area || ''));
-      setSubarea(isAdmin ? (presetLocation?.subarea || '') : '');
+      const targetSede = isAdmin ? (presetLocation?.sede || currentUser?.sede || sedesList[0]?.nombre || '') : (currentUser?.sede || '');
+      setSede(targetSede);
+      let initArea = presetLocation?.area || '';
+      let initSubarea = presetLocation?.subarea || '';
+      if (!isAdmin) {
+        const userKey = `${currentUser?.username || ''}::${currentUser?.sede || ''}`;
+        if (rememberedUserLocationRef.current.key !== userKey) {
+          rememberedUserLocationRef.current = {
+            key: userKey,
+            area: currentUser?.area || '',
+            subarea: ''
+          };
+        }
+        initArea = rememberedUserLocationRef.current.area;
+        initSubarea = rememberedUserLocationRef.current.subarea;
+      }
+      setArea(initArea);
+      setSubarea(initSubarea);
+      lastSavedLocationRef.current = { area: initArea, subarea: initSubarea };
       setCantidadInicial('1');
       setCondicionUso('Instalado');
       setMarca('');
@@ -213,12 +336,35 @@ export function AssetFormModal({
     }
   }, [isOpen, editingAsset, presetLocation, currentUser, isAdmin, sedesList]);
 
+  const availableAreasForSede = useMemo(() => {
+    const sedeObj = sedesList.find(s => normalizeAssetStr(s.nombre) === normalizeAssetStr(sede));
+    const configured = Array.isArray(sedeObj?.areas) ? sedeObj.areas : [];
+    const baseList = configured.length > 0
+      ? configured.map((ref) => {
+          const found = areasList.find(a => a.id === ref || normalizeAssetStr(a.nombre) === normalizeAssetStr(ref));
+          return found ? found.nombre : ref;
+        })
+      : areasList.map(a => a.nombre);
+
+    const merged = [...baseList];
+    if (area && !merged.some(a => normalizeAssetStr(a) === normalizeAssetStr(area))) {
+      merged.push(area);
+    }
+    if (
+      !isAdmin &&
+      currentUser?.area &&
+      !merged.some(a => normalizeAssetStr(a) === normalizeAssetStr(currentUser.area))
+    ) {
+      merged.push(currentUser.area);
+    }
+    return merged;
+  }, [sede, sedesList, areasList, area, isAdmin, currentUser?.area]);
+
   const availableSubareas = useMemo(() => {
     return subareas.filter(sub => {
       const sameSede = normalizeAssetStr(sub.sede) === normalizeAssetStr(sede);
       if (!sameSede) return false;
-      if (!area) return true;
-      return !sub.area || normalizeAssetStr(sub.area) === normalizeAssetStr(area);
+      return normalizeAssetStr(sub.area) === normalizeAssetStr(area);
     });
   }, [subareas, sede, area]);
 
@@ -241,6 +387,7 @@ export function AssetFormModal({
         tipoRegistro !== origTipo ||
         nombre !== (editingAsset.nombre || '') ||
         etiquetaId !== (editingAsset.etiquetaId || '') ||
+        area !== (editingAsset.area || '') ||
         subarea !== (editingAsset.subarea || '') ||
         cantidadInicial !== String(editingAsset.cantidadInicial || 1) ||
         condicionUso !== (editingAsset.condicionUso || 'Instalado') ||
@@ -254,7 +401,10 @@ export function AssetFormModal({
       tipoRegistro !== 'individual' ||
       nombre.trim() !== '' ||
       etiquetaId !== '' ||
-      (!isAdmin && subarea !== '') ||
+      (!isAdmin && (
+        area !== lastSavedLocationRef.current.area ||
+        subarea !== lastSavedLocationRef.current.subarea
+      )) ||
       cantidadInicial !== '1' ||
       condicionUso !== 'Instalado' ||
       (tipoRegistro === 'individual' && (
@@ -440,6 +590,13 @@ export function AssetFormModal({
         currentUser
       );
       setSubarea(created.nombre);
+      if (!isAdmin && !editingAsset) {
+        rememberedUserLocationRef.current = {
+          key: `${currentUser?.username || ''}::${currentUser?.sede || ''}`,
+          area,
+          subarea: created.nombre
+        };
+      }
       setQuickNewSubarea('');
       setIsAddingSubarea(false);
     } catch (err) {
@@ -463,8 +620,13 @@ export function AssetFormModal({
     setQuickNewSubarea('');
     setShowBlankPiecesConfirm({ isOpen: false, count: 0 });
     initialUnidadesJsonRef.current = '[]';
+    lastSavedLocationRef.current = { area, subarea };
     if (!isAdmin) {
-      setSubarea('');
+      rememberedUserLocationRef.current = {
+        key: `${currentUser?.username || ''}::${currentUser?.sede || ''}`,
+        area,
+        subarea
+      };
     }
     if (formRef.current) {
       formRef.current.scrollTo({ top: 0, behavior: 'smooth' });
@@ -630,14 +792,18 @@ export function AssetFormModal({
     <>
       {createPortal(
         <div
-          className={`fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-4 bg-slate-950/60 backdrop-blur-xs transition-opacity duration-200 ${
+          className={`fixed inset-0 z-[120] flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/60 backdrop-blur-xs transition-opacity duration-200 ${
             isClosing ? 'opacity-0' : 'opacity-100'
           }`}
           onClick={attemptClose}
         >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-full max-w-2xl bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[92dvh] transition-all duration-200 ${
+        className={`w-full max-w-2xl bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col transition-[transform,opacity] duration-200 ${
+          tipoRegistro === 'grupo'
+            ? 'h-full max-h-full sm:h-[min(88dvh,780px)] sm:max-h-[90dvh]'
+            : 'max-h-full sm:max-h-[90dvh]'
+        } ${
           isClosing ? 'scale-95 opacity-0' : 'scale-100 opacity-100'
         }`}
       >
@@ -664,8 +830,14 @@ export function AssetFormModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0">
-          <div ref={formRef} className="p-4 sm:p-5 space-y-3.5 overflow-y-auto flex-1 min-h-0">
+        <form onSubmit={handleSubmit} autoComplete="off" className="flex flex-col flex-1 min-h-0">
+          <div
+            ref={formRef}
+            onFocusCapture={handleFormFocusCapture}
+            className={`relative p-4 sm:p-5 space-y-3.5 overflow-y-auto flex-1 min-h-0 scroll-smooth ${
+              tipoRegistro === 'grupo' ? 'pb-24' : ''
+            }`}
+          >
           {errorMsg && (
             <div className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800 rounded-xl px-3.5 py-2.5">
               {errorMsg}
@@ -703,59 +875,104 @@ export function AssetFormModal({
                 )}
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200">
                   <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span className="truncate">
-                    <strong>{sede}</strong> • {area || 'General'}
+                    <strong>{sede}</strong>
+                    {' • '}
+                    {area || 'General / Toda la sede'}
+                    {subarea ? ` • ${subarea}` : ''}
                   </span>
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                      Sub-área (opcional)
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 block mb-1">
+                      Área
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsAddingSubarea(prev => !prev);
-                        setErrorMsg('');
-                      }}
-                      className="text-[10px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                    >
-                      {isAddingSubarea ? 'Cancelar' : '+ Nueva'}
-                    </button>
-                  </div>
-                  {isAddingSubarea ? (
-                    <div className="flex items-center gap-1.5 pt-1">
-                      <FloatingInput
-                        label="Nueva sub-área"
-                        value={quickNewSubarea}
-                        onChange={(e) => setQuickNewSubarea(e.target.value)}
-                        placeholder="Ej. Caja 1, Mostrador..."
-                        maxLength={50}
-                      />
-                      <button
-                        type="button"
-                        onClick={handleCreateQuickSubarea}
-                        className="px-3 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer shrink-0 transition-colors"
-                      >
-                        <Check className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ) : (
                     <select
-                      value={subarea}
-                      onChange={(e) => setSubarea(e.target.value)}
+                      value={area}
+                      onChange={(e) => {
+                        const nextArea = e.target.value;
+                        setArea(nextArea);
+                        setSubarea('');
+                        setIsAddingSubarea(false);
+                        setQuickNewSubarea('');
+                        if (!editingAsset) {
+                          rememberedUserLocationRef.current = {
+                            key: `${currentUser?.username || ''}::${currentUser?.sede || ''}`,
+                            area: nextArea,
+                            subarea: ''
+                          };
+                        }
+                      }}
                       className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-2 focus:border-blue-500 rounded-2xl px-3 py-2.5 text-xs text-slate-900 dark:text-white outline-none transition-all duration-200"
                     >
-                      <option value="">Sin sub-área</option>
-                      {availableSubareas.map((sb) => (
-                        <option key={sb.id} value={sb.nombre}>{sb.nombre}</option>
+                      <option value="">General / Toda la sede</option>
+                      {availableAreasForSede.map((aName) => (
+                        <option key={aName} value={aName}>{aName}</option>
                       ))}
                     </select>
-                  )}
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Sub-área (opcional)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsAddingSubarea(prev => !prev);
+                          setErrorMsg('');
+                        }}
+                        className="text-[10px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        {isAddingSubarea ? 'Cancelar' : '+ Nueva'}
+                      </button>
+                    </div>
+                    {isAddingSubarea ? (
+                      <div className="flex items-center gap-1.5">
+                        <FloatingInput
+                          label="Nueva sub-área"
+                          suppressAutofillBar
+                          value={quickNewSubarea}
+                          onChange={(e) => setQuickNewSubarea(e.target.value)}
+                          placeholder="Ej. Caja 1, Mostrador..."
+                          maxLength={50}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleCreateQuickSubarea}
+                          className="px-3 py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Check className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ) : (
+                      <select
+                        value={subarea}
+                        onChange={(e) => {
+                          const nextSub = e.target.value;
+                          setSubarea(nextSub);
+                          if (!editingAsset) {
+                            rememberedUserLocationRef.current = {
+                              key: `${currentUser?.username || ''}::${currentUser?.sede || ''}`,
+                              area,
+                              subarea: nextSub
+                            };
+                          }
+                        }}
+                        className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-2 focus:border-blue-500 rounded-2xl px-3 py-2.5 text-xs text-slate-900 dark:text-white outline-none transition-all duration-200"
+                      >
+                        <option value="">Sin sub-área</option>
+                        {availableSubareas.map((sb) => (
+                          <option key={sb.id} value={sb.nombre}>{sb.nombre}</option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -800,6 +1017,7 @@ export function AssetFormModal({
               <FloatingInput
                 label={tipoRegistro === 'grupo' ? 'Nombre del grupo' : 'Nombre del bien'}
                 required
+                suppressAutofillBar
                 value={nombre}
                 onChange={(e) => setNombre(e.target.value)}
                 placeholder={tipoRegistro === 'grupo' ? 'Ej. Punto de Venta Completo' : 'Ej. Contador de billetes'}
@@ -883,6 +1101,7 @@ export function AssetFormModal({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                 <FloatingInput
                   label="Marca (opcional)"
+                  suppressAutofillBar
                   value={marca}
                   onChange={(e) => setMarca(e.target.value)}
                   placeholder="Ej. HP"
@@ -890,6 +1109,7 @@ export function AssetFormModal({
 
                 <FloatingInput
                   label="Modelo (opcional)"
+                  suppressAutofillBar
                   value={modelo}
                   onChange={(e) => setModelo(e.target.value)}
                   placeholder="Ej. AIO G27-847-H4FBH"
@@ -897,6 +1117,7 @@ export function AssetFormModal({
 
                 <FloatingInput
                   label="No. de serie (opcional)"
+                  suppressAutofillBar
                   value={numeroSerie}
                   onChange={(e) => setNumeroSerie(e.target.value)}
                   placeholder="Ej. HYTUJG749HN"
@@ -909,6 +1130,7 @@ export function AssetFormModal({
               <FloatingInput
                 label="Observaciones y notas (aparece en la etiqueta)"
                 multiline
+                suppressAutofillBar
                 rows={2}
                 value={observaciones}
                 onChange={(e) => setObservaciones(e.target.value)}
@@ -919,81 +1141,84 @@ export function AssetFormModal({
 
           {/* Componentes del grupo */}
           {tipoRegistro === 'grupo' && (
-            <div className="space-y-2.5 border-t border-slate-100 dark:border-slate-800 pt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Componentes incluidos por grupo</span>
-                  </h4>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {numericQty > 1
-                      ? `Personaliza las piezas, marca, modelo, serie y notas en cada grupo (${numericQty}).`
-                      : 'Define las piezas incluidas y sus datos opcionales.'}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {onOpenPlantillas && currentUnitComponents.some(c => String(c.nombre || '').trim()) && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenPlantillas({
-                        nombre: nombre.trim(),
-                        componentes: currentUnitComponents.filter(c => String(c.nombre || '').trim())
-                      })}
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                      title="Guardar estas piezas como una plantilla rápida"
-                    >
-                      <BookmarkPlus className="w-3 h-3" />
-                      <span>Guardar plantilla</span>
-                    </button>
-                  )}
-                  {onOpenPlantillas && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenPlantillas(null)}
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                      title="Crear, editar o eliminar plantillas"
-                    >
-                      <Settings2 className="w-3 h-3" />
-                      <span>Plantillas</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleAddComponent}
-                    className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Pieza</span>
-                  </button>
-                </div>
-              </div>
-
-              {plantillas.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 mr-0.5">
-                    Plantillas:
-                  </span>
-                  {plantillas.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      onClick={() => handleApplyTemplate(tpl)}
-                      className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                      title={`Aplicar plantilla (${tpl.componentes?.length || 0} piezas)`}
-                    >
-                      <Bookmark className="w-3 h-3 text-slate-500 shrink-0" />
-                      <span>{tpl.nombre}</span>
-                      <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
-                        ({tpl.componentes?.length || 0})
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Contenedor integrado con pestañas estilo Chrome cuando Cantidad > 1 */}
+            <div className="border-t border-slate-100 dark:border-slate-800 pt-1">
               <AssetUnitChromeTabs
+                stickyHeader
+                headerSlot={(
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Componentes incluidos por grupo</span>
+                        </h4>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {numericQty > 1
+                            ? `Personaliza las piezas, marca, modelo, serie y notas en cada grupo (${numericQty}).`
+                            : 'Define las piezas incluidas y sus datos opcionales.'}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {onOpenPlantillas && currentUnitComponents.some(c => String(c.nombre || '').trim()) && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenPlantillas({
+                              nombre: nombre.trim(),
+                              componentes: currentUnitComponents.filter(c => String(c.nombre || '').trim())
+                            })}
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                            title="Guardar estas piezas como una plantilla rápida"
+                          >
+                            <BookmarkPlus className="w-3 h-3" />
+                            <span>Guardar plantilla</span>
+                          </button>
+                        )}
+                        {onOpenPlantillas && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenPlantillas(null)}
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                            title="Crear, editar o eliminar plantillas"
+                          >
+                            <Settings2 className="w-3 h-3" />
+                            <span>Plantillas</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleAddComponent}
+                          className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>Pieza</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {plantillas.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 mr-0.5">
+                          Plantillas:
+                        </span>
+                        {plantillas.map((tpl) => (
+                          <button
+                            key={tpl.id}
+                            type="button"
+                            onClick={() => handleApplyTemplate(tpl)}
+                            className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200/80 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                            title={`Aplicar plantilla (${tpl.componentes?.length || 0} piezas)`}
+                          >
+                            <Bookmark className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span>{tpl.nombre}</span>
+                            <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                              ({tpl.componentes?.length || 0})
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 tabs={
                   numericQty > 1
                     ? Array.from({ length: numericQty }, (_, uIdx) => {
@@ -1026,7 +1251,7 @@ export function AssetFormModal({
                     currentUnitComponents.map((comp, idx) => (
                     <div
                       key={comp.id || idx}
-                      className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-800 space-y-2.5"
+                      className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/85 border border-slate-200/80 dark:border-slate-700/80 focus-within:border-blue-300 dark:focus-within:border-blue-700/80 focus-within:shadow-xs transition-all duration-300 space-y-2.5"
                     >
                       <div className="flex items-center gap-2 pt-0.5">
                         <span className="text-[11px] font-mono font-bold text-slate-400 w-5 shrink-0">
@@ -1035,6 +1260,7 @@ export function AssetFormModal({
                         <FloatingInput
                           label="Nombre de la pieza"
                           required
+                          suppressAutofillBar
                           value={comp.nombre || ''}
                           onChange={(e) => handleUpdateComponentName(idx, e.target.value)}
                           placeholder="Ej. PC AIO, Teclado, Escáner..."
@@ -1052,18 +1278,21 @@ export function AssetFormModal({
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pl-7 pt-0.5">
                         <FloatingInput
                           label="Marca (opc.)"
+                          suppressAutofillBar
                           value={comp.marca || ''}
                           onChange={(e) => handleUpdateUnitField(idx, 'marca', e.target.value)}
                           placeholder="Ej. HP"
                         />
                         <FloatingInput
                           label="Modelo (opc.)"
+                          suppressAutofillBar
                           value={comp.modelo || ''}
                           onChange={(e) => handleUpdateUnitField(idx, 'modelo', e.target.value)}
                           placeholder="Ej. ProOne"
                         />
                         <FloatingInput
                           label="Serie (opc.)"
+                          suppressAutofillBar
                           value={comp.numeroSerie || ''}
                           onChange={(e) => handleUpdateUnitField(idx, 'numeroSerie', e.target.value)}
                           placeholder="No. Serie"
@@ -1075,6 +1304,7 @@ export function AssetFormModal({
                         <FloatingInput
                           label="Notas (opc.)"
                           multiline
+                          suppressAutofillBar
                           rows={2}
                           value={comp.observaciones || ''}
                           onChange={(e) => handleUpdateUnitField(idx, 'observaciones', e.target.value)}

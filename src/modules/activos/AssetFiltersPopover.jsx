@@ -240,7 +240,9 @@ export function AssetFiltersPopover({
               >
                 <option value="">Todas</option>
                 {subareasOptions.map(sb => (
-                  <option key={sb.id} value={sb.nombre}>{sb.nombre}</option>
+                  <option key={sb.id} value={sb.nombre}>
+                    {filterArea ? sb.nombre : `${sb.nombre} (${sb.area || 'General'})`}
+                  </option>
                 ))}
               </select>
             </div>

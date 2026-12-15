@@ -162,17 +162,21 @@ export function DespachoDirectoModal({
         setAreasList(areas);
       });
 
-      const unsubSolicitudes = transferService.subscribeSolicitudes((list) => {
-        const drafts = list.filter(
+      const unsubDrafts = transferService.subscribeDispatchDrafts((list) => {
+        const fromCollection = list.filter(
           s => s.estado === 'borrador' && isDirectDispatch(s) && canUserDispatch(s, currentUser)
         );
-        setDirectDrafts(drafts);
+        const seenIds = new Set(fromCollection.map(s => s.id));
+        const legacy = (transferService.getLocalSolicitudes() || []).filter(
+          s => s.estado === 'borrador' && isDirectDispatch(s) && canUserDispatch(s, currentUser) && !seenIds.has(s.id)
+        );
+        setDirectDrafts([...fromCollection, ...legacy]);
       });
 
       return () => {
         unsubSedes();
         unsubAreas();
-        unsubSolicitudes();
+        unsubDrafts();
       };
     }
   }, [isOpen, currentUser]);

@@ -14,6 +14,7 @@ export const FloatingInput = forwardRef(function FloatingInput(
     onChange,
     onFocus,
     onBlur,
+    onKeyDown,
     placeholder = '',
     required = false,
     disabled = false,
@@ -23,6 +24,7 @@ export const FloatingInput = forwardRef(function FloatingInput(
     endAdornment = null,
     error = '',
     multiline = false,
+    suppressAutofillBar = false,
     rows = 2,
     ...props
   },
@@ -105,11 +107,45 @@ export const FloatingInput = forwardRef(function FloatingInput(
 
   const labelDuration = Math.max(3.5, Number((labelOverflow.distance / 24 + 2).toFixed(2)));
   const placeholderDuration = Math.max(3.5, Number((placeholderOverflow.distance / 24 + 2).toFixed(2)));
+  const isSingleLineTextarea = !multiline && Boolean(suppressAutofillBar) && type === 'text';
+  const useTextarea = multiline || isSingleLineTextarea;
   const showLabelMarquee = !hasValue && !isFocused && !multiline && Boolean(label) && labelOverflow.overflowing && labelOverflow.distance > 0;
   const showPlaceholderMarquee = isFocused && !hasValue && !multiline && Boolean(placeholder) && placeholderOverflow.overflowing && placeholderOverflow.distance > 0;
 
+  const handleTextareaChange = (e) => {
+    if (isSingleLineTextarea && typeof e?.target?.value === 'string' && /[\r\n]/.test(e.target.value)) {
+      const sanitized = e.target.value.replace(/[\r\n]+/g, ' ');
+      e.target.value = sanitized;
+    }
+    if (onChange) onChange(e);
+  };
+
+  const handleTextareaKeyDown = (e) => {
+    if (onKeyDown) onKeyDown(e);
+    if (e.defaultPrevented || !isSingleLineTextarea) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const form = e.currentTarget.form;
+      if (form) {
+        if (props.enterKeyHint === 'send' || props.enterKeyHint === 'go') {
+          form.requestSubmit?.();
+          return;
+        }
+        const focusables = Array.from(
+          form.querySelectorAll('input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled])')
+        ).filter((el) => el.offsetParent !== null);
+        const idx = focusables.indexOf(e.currentTarget);
+        if (idx >= 0 && idx < focusables.length - 1) {
+          focusables[idx + 1].focus();
+          return;
+        }
+      }
+      e.currentTarget.blur();
+    }
+  };
+
   return (
-    <div ref={containerRef} className={`relative w-full ${containerClassName}`}>
+    <div ref={containerRef} data-floating-field="true" className={`relative w-full ${containerClassName}`}>
       <div className="relative w-full">
         {Icon && (
           <div
@@ -121,17 +157,25 @@ export const FloatingInput = forwardRef(function FloatingInput(
           </div>
         )}
 
-        {multiline ? (
+        {useTextarea ? (
           <textarea
             ref={ref}
             id={inputId}
             name={name}
-            rows={rows}
+            rows={isSingleLineTextarea ? 1 : rows}
+            wrap={isSingleLineTextarea ? 'off' : undefined}
+            autoComplete={suppressAutofillBar ? 'off' : props.autoComplete}
+            enterKeyHint={isSingleLineTextarea ? (props.enterKeyHint || 'next') : props.enterKeyHint}
             value={value}
-            onChange={onChange}
+            onChange={handleTextareaChange}
+            onKeyDown={handleTextareaKeyDown}
             disabled={disabled}
             required={required}
-            placeholder={isFocused ? placeholder : ''}
+            placeholder={
+              isSingleLineTextarea
+                ? (isFocused && !showPlaceholderMarquee ? placeholder : '')
+                : (isFocused ? placeholder : '')
+            }
             onFocus={(e) => {
               setIsFocused(true);
               if (onFocus) onFocus(e);
@@ -140,7 +184,11 @@ export const FloatingInput = forwardRef(function FloatingInput(
               setIsFocused(false);
               if (onBlur) onBlur(e);
             }}
-            className={`w-full bg-white dark:bg-slate-900 rounded-2xl p-3.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-all duration-200 outline-none resize-none ${
+            className={`w-full bg-white dark:bg-slate-900 rounded-2xl text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-all duration-200 outline-none resize-none ${
+              isSingleLineTextarea
+                ? 'px-3.5 py-3 leading-4 whitespace-nowrap overflow-x-auto overflow-y-hidden [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'
+                : 'p-3.5'
+            } ${
               Icon ? 'pl-10' : 'pl-3.5'
             } ${endAdornment ? 'pr-11' : 'pr-3.5'} ${
               isFocused
@@ -161,6 +209,7 @@ export const FloatingInput = forwardRef(function FloatingInput(
             type={type}
             value={value}
             onChange={onChange}
+            onKeyDown={onKeyDown}
             disabled={disabled}
             required={required}
             placeholder={isFocused && !showPlaceholderMarquee ? placeholder : ''}

@@ -25,6 +25,7 @@ import {
   deleteUser as deleteAuthUser,
   signOut
 } from 'firebase/auth';
+import { userPreferencesService } from '../../shared/userPreferencesService';
 
 const CURRENT_USER_KEY = 'erp_current_user';
 
@@ -607,8 +608,16 @@ export const userService = {
     }
   },
 
-  subscribeCurrentUser(currentUser, onUpdate) {
+  subscribeCurrentUser(currentUser, onUpdate, onPreferencesUpdate) {
     if (!currentUser?.id || typeof onUpdate !== 'function') return () => {};
+
+    const username = (currentUser.username || currentUser.id || '').toLowerCase();
+    const initialPrefs = userPreferencesService.getLocalPreferences(username);
+    userPreferencesService.applyPreferences(initialPrefs);
+    if (typeof onPreferencesUpdate === 'function') {
+      onPreferencesUpdate(initialPrefs);
+    }
+
     try {
       const userDocRef = doc(db, 'usuarios', currentUser.id);
       return onSnapshot(
@@ -616,6 +625,9 @@ export const userService = {
         (snap) => {
           if (!snap.exists()) return;
           const data = snap.data() || {};
+
+          userPreferencesService.syncPreferencesFromUserData(currentUser, data, onPreferencesUpdate);
+
           const roles = data.roles || data.rol || ['solicitar'];
           const normalizedRoles = Array.isArray(roles) ? roles : [roles];
           const latestLocal = this.getCurrentUser() || currentUser;

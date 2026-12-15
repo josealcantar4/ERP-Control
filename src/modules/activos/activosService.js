@@ -13,8 +13,14 @@ import {
   onSnapshot,
   query,
   where,
-  getDocs
+  getDocs,
+  orderBy,
+  limit,
+  startAfter
 } from 'firebase/firestore';
+
+export const ACTIVOS_INITIAL_PAGE_SIZE = 10;
+export const ACTIVOS_LOAD_STEP = 10;
 
 const LOCAL_ACTIVOS_KEY = 'erp_control_activos_bienes';
 const LOCAL_ETIQUETAS_KEY = 'erp_control_activos_etiquetas';
@@ -24,6 +30,25 @@ const LOCAL_PENDING_OPS_KEY = 'erp_pending_sync_activos';
 
 const inFlightAssetOps = new Map();
 let assetRetryTimer = null;
+
+const bienesSessionState = {
+  extraDocs: new Map(),
+  liveDocs: [],
+  lastSnap: null,
+  hasMoreRemote: false,
+  isPaginatedQuery: false,
+  metaListeners: new Set()
+};
+
+function notifyBienesMeta() {
+  const snapshot = {
+    hasMoreRemote: bienesSessionState.hasMoreRemote,
+    isPaginatedQuery: bienesSessionState.isPaginatedQuery
+  };
+  bienesSessionState.metaListeners.forEach((cb) => {
+    try { cb(snapshot); } catch (_) {}
+  });
+}
 
 function loadPendingOpsMap() {
   const map = new Map();
@@ -347,6 +372,11 @@ export function canUserManageSubarea(subarea, user) {
   return creator === username;
 }
 
+export function canUserEditSubarea(subarea, user) {
+  if (!subarea || !user) return false;
+  return isAssetAdmin(user);
+}
+
 export function canUserManagePlantilla(plantilla, user) {
   if (!plantilla || !user) return false;
   if (isAssetAdmin(user)) return true;
@@ -584,25 +614,53 @@ export const activosService = {
     return sortBienesByRecent(filterBienesByUserScope(raw, currentUser));
   },
 
-  subscribeBienes(onUpdate, currentUser = null) {
+  subscribeBienes(onUpdate, currentUser = null, onPaginationMeta = null) {
     const initial = this.getLocalBienes(currentUser);
     onUpdate(initial);
+
+    bienesSessionState.extraDocs.clear();
+    bienesSessionState.liveDocs = [];
+    bienesSessionState.lastSnap = null;
+    bienesSessionState.hasMoreRemote = false;
+    bienesSessionState.isPaginatedQuery = false;
+
+    if (typeof onPaginationMeta === 'function') {
+      bienesSessionState.metaListeners.add(onPaginationMeta);
+      onPaginationMeta({ hasMoreRemote: false, isPaginatedQuery: false });
+    }
 
     let unsubSnap = null;
     if (isFirebaseConfigured && currentUser) {
       try {
         const isAdmin = isAssetAdmin(currentUser);
-        const q = isAdmin || !currentUser.sede
-          ? query(collection(db, 'activos_bienes'))
+        const usePaginated = isAdmin || !currentUser.sede;
+        bienesSessionState.isPaginatedQuery = usePaginated;
+
+        const q = usePaginated
+          ? query(collection(db, 'activos_bienes'), orderBy('createdAt', 'desc'), limit(ACTIVOS_INITIAL_PAGE_SIZE + 1))
           : query(collection(db, 'activos_bienes'), where('sede', '==', currentUser.sede));
 
         unsubSnap = onSnapshot(
           q,
           (snap) => {
-            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+            const rawDocs = snap.docs || [];
+            const displayDocs = usePaginated ? rawDocs.slice(0, ACTIVOS_INITIAL_PAGE_SIZE) : rawDocs;
+            const list = displayDocs.map(d => ({ id: d.id, ...d.data() }));
+            bienesSessionState.liveDocs = list;
+
+            if (usePaginated && bienesSessionState.extraDocs.size === 0) {
+              bienesSessionState.hasMoreRemote = rawDocs.length > ACTIVOS_INITIAL_PAGE_SIZE;
+              bienesSessionState.lastSnap = displayDocs[displayDocs.length - 1] || null;
+              notifyBienesMeta();
+            }
+
+            const mergedMap = new Map();
+            bienesSessionState.extraDocs.forEach((docItem, docId) => mergedMap.set(docId, docItem));
+            list.forEach((docItem) => mergedMap.set(docItem.id, docItem));
+
             const reconciled = reconcileCollectionWithPending(
               'activos_bienes',
-              list,
+              Array.from(mergedMap.values()),
               getLocalData(LOCAL_ACTIVOS_KEY, []),
               Boolean(snap.metadata?.fromCache)
             );
@@ -629,6 +687,9 @@ export const activosService = {
     }
 
     return () => {
+      if (typeof onPaginationMeta === 'function') {
+        bienesSessionState.metaListeners.delete(onPaginationMeta);
+      }
       if (typeof unsubSnap === 'function') {
         try { unsubSnap(); } catch (_) {}
       }
@@ -636,6 +697,144 @@ export const activosService = {
         window.removeEventListener('erp_activos_bienes_changed', handler);
       }
     };
+  },
+
+  async loadMoreBienes(currentUser = null, step = ACTIVOS_LOAD_STEP) {
+    if (
+      !isFirebaseConfigured ||
+      !currentUser ||
+      !bienesSessionState.isPaginatedQuery ||
+      !bienesSessionState.hasMoreRemote ||
+      !bienesSessionState.lastSnap
+    ) {
+      return { loadedCount: 0, hasMoreRemote: false };
+    }
+
+    const safeStep = Math.max(1, Number(step || ACTIVOS_LOAD_STEP));
+    const qNext = query(
+      collection(db, 'activos_bienes'),
+      orderBy('createdAt', 'desc'),
+      startAfter(bienesSessionState.lastSnap),
+      limit(safeStep + 1)
+    );
+    const snap = await getDocs(qNext);
+    const rawDocs = snap.docs || [];
+    const pageDocs = rawDocs.slice(0, safeStep);
+
+    pageDocs.forEach((d) => {
+      bienesSessionState.extraDocs.set(d.id, { id: d.id, ...d.data() });
+    });
+    if (pageDocs.length > 0) {
+      bienesSessionState.lastSnap = pageDocs[pageDocs.length - 1];
+    }
+    bienesSessionState.hasMoreRemote = rawDocs.length > safeStep;
+    notifyBienesMeta();
+
+    const mergedMap = new Map();
+    bienesSessionState.extraDocs.forEach((docItem, docId) => mergedMap.set(docId, docItem));
+    bienesSessionState.liveDocs.forEach((docItem) => mergedMap.set(docItem.id, docItem));
+
+    const reconciled = reconcileCollectionWithPending(
+      'activos_bienes',
+      Array.from(mergedMap.values()),
+      getLocalData(LOCAL_ACTIVOS_KEY, []),
+      Boolean(snap.metadata?.fromCache)
+    );
+    const sorted = sortBienesByRecent(filterBienesByUserScope(reconciled, currentUser));
+    saveLocalData(LOCAL_ACTIVOS_KEY, sorted, 'erp_activos_bienes_changed');
+
+    return { loadedCount: pageDocs.length, hasMoreRemote: bienesSessionState.hasMoreRemote };
+  },
+
+  async loadAllRemainingBienes(currentUser = null) {
+    if (
+      !isFirebaseConfigured ||
+      !currentUser ||
+      !bienesSessionState.isPaginatedQuery ||
+      !bienesSessionState.hasMoreRemote ||
+      !bienesSessionState.lastSnap
+    ) {
+      return this.getLocalBienes(currentUser);
+    }
+
+    const qRest = query(
+      collection(db, 'activos_bienes'),
+      orderBy('createdAt', 'desc'),
+      startAfter(bienesSessionState.lastSnap)
+    );
+    const snap = await getDocs(qRest);
+    const rawDocs = snap.docs || [];
+
+    rawDocs.forEach((d) => {
+      bienesSessionState.extraDocs.set(d.id, { id: d.id, ...d.data() });
+    });
+    if (rawDocs.length > 0) {
+      bienesSessionState.lastSnap = rawDocs[rawDocs.length - 1];
+    }
+    bienesSessionState.hasMoreRemote = false;
+    notifyBienesMeta();
+
+    const mergedMap = new Map();
+    bienesSessionState.extraDocs.forEach((docItem, docId) => mergedMap.set(docId, docItem));
+    bienesSessionState.liveDocs.forEach((docItem) => mergedMap.set(docItem.id, docItem));
+
+    const reconciled = reconcileCollectionWithPending(
+      'activos_bienes',
+      Array.from(mergedMap.values()),
+      getLocalData(LOCAL_ACTIVOS_KEY, []),
+      Boolean(snap.metadata?.fromCache)
+    );
+    const sorted = sortBienesByRecent(filterBienesByUserScope(reconciled, currentUser));
+    saveLocalData(LOCAL_ACTIVOS_KEY, sorted, 'erp_activos_bienes_changed');
+
+    return sorted;
+  },
+
+  async findAssetByCodeOnDemand(rawCode, currentUser = null) {
+    const clean = String(rawCode || '').trim().toUpperCase();
+    if (!clean) return null;
+
+    const currentLocal = this.getLocalBienes(currentUser);
+    const localHit = findAssetByScannedCode(clean, currentLocal);
+    if (localHit) return localHit;
+
+    if (!isFirebaseConfigured || !currentUser || !bienesSessionState.hasMoreRemote) {
+      return null;
+    }
+
+    const tagMatch = clean.match(/^(ACT-[A-Z0-9]+)(?:-U(\d+))?(?:-C(\d+))?$/);
+    if (tagMatch) {
+      const baseCode = tagMatch[1];
+      try {
+        const qByCode = query(
+          collection(db, 'activos_bienes'),
+          where('codigoInventario', '==', baseCode),
+          limit(1)
+        );
+        const snap = await getDocs(qByCode);
+        if (!snap.empty) {
+          snap.docs.forEach((d) => {
+            bienesSessionState.extraDocs.set(d.id, { id: d.id, ...d.data() });
+          });
+          const mergedMap = new Map();
+          currentLocal.forEach(item => mergedMap.set(item.id, item));
+          bienesSessionState.extraDocs.forEach((docItem, docId) => mergedMap.set(docId, docItem));
+          const sorted = sortBienesByRecent(filterBienesByUserScope(Array.from(mergedMap.values()), currentUser));
+          saveLocalData(LOCAL_ACTIVOS_KEY, sorted, 'erp_activos_bienes_changed');
+          return findAssetByScannedCode(clean, sorted);
+        }
+      } catch (err) {
+        console.warn('Error buscando activo por código en Firestore:', err);
+      }
+    }
+
+    // Respaldo: si el código escaneado es un número de serie en registros aún no paginados
+    try {
+      const all = await this.loadAllRemainingBienes(currentUser);
+      return findAssetByScannedCode(clean, all);
+    } catch {
+      return null;
+    }
   },
 
   async createBien(payload, currentUser) {
@@ -646,12 +845,10 @@ export const activosService = {
     const isAdmin = isAssetAdmin(currentUser);
     const targetSede = isAdmin ? (payload.sede || currentUser.sede || '') : (currentUser.sede || '');
     const targetSedeId = isAdmin ? (payload.sedeId || '') : (currentUser.sedeId || '');
-    const targetArea = isAdmin
-      ? (payload.area || '').trim()
-      : (payload.isReplacement ? (payload.area || currentUser.area || '') : (currentUser.area || '')).trim();
-    const targetAreaId = isAdmin
+    const targetArea = (payload.area !== undefined ? String(payload.area || '') : (currentUser.area || '')).trim();
+    const targetAreaId = payload.areaId !== undefined
       ? (payload.areaId || '')
-      : (payload.isReplacement ? (payload.areaId || currentUser.areaId || '') : (currentUser.areaId || ''));
+      : (payload.area !== undefined ? '' : (currentUser.areaId || ''));
 
     if (!targetSede) {
       throw new Error('Debes seleccionar la sede donde se ubica el bien.');
@@ -797,6 +994,10 @@ export const activosService = {
       updatedAt: new Date().toISOString(),
       updatedBy: currentUser?.username || ''
     };
+
+    if (bienesSessionState.extraDocs.has(id)) {
+      bienesSessionState.extraDocs.set(id, updatedItem);
+    }
 
     const nextLocal = existingList.map(b => (b.id === id ? updatedItem : b));
     saveLocalData(LOCAL_ACTIVOS_KEY, nextLocal, 'erp_activos_bienes_changed');
@@ -998,6 +1199,10 @@ export const activosService = {
       updatedAt: nowIso,
       updatedBy: currentUser?.username || ''
     };
+
+    if (bienesSessionState.extraDocs.has(assetId)) {
+      bienesSessionState.extraDocs.set(assetId, updatedAsset);
+    }
 
     const latestLocal = getLocalData(LOCAL_ACTIVOS_KEY, []);
     const nextLocal = latestLocal.map(b => (b.id === assetId ? updatedAsset : b));
@@ -1229,8 +1434,10 @@ export const activosService = {
     const isAdmin = isAssetAdmin(currentUser);
     const targetSede = isAdmin ? (sede || currentUser?.sede || '') : (currentUser?.sede || '');
     const targetSedeId = isAdmin ? (sedeId || '') : (currentUser?.sedeId || '');
-    const targetArea = isAdmin ? (area || '').trim() : (currentUser?.area || '').trim();
-    const targetAreaId = isAdmin ? (areaId || '') : (currentUser?.areaId || '');
+    const targetArea = (area !== undefined ? String(area || '') : (currentUser?.area || '')).trim();
+    const targetAreaId = areaId !== undefined
+      ? (areaId || '')
+      : (area !== undefined ? '' : (currentUser?.areaId || ''));
 
     if (!targetSede) throw new Error('Debes indicar la sede para la sub-área.');
 
@@ -1264,6 +1471,59 @@ export const activosService = {
 
     enqueueAssetWrite('activos_subareas', id, item);
     return item;
+  },
+
+  async updateSubarea(id, { nombre, sede, sedeId = '', area = '', areaId = '' }, currentUser) {
+    if (!id) throw new Error('ID de sub-área requerido.');
+    if (!isAssetAdmin(currentUser)) {
+      throw new Error('Solo el Administrador puede editar sub-áreas.');
+    }
+
+    const current = getLocalData(LOCAL_SUBAREAS_KEY, []);
+    const existing = current.find(s => s.id === id);
+    if (!existing) {
+      throw new Error('La sub-área no fue encontrada.');
+    }
+
+    const cleanNombre = (nombre !== undefined ? String(nombre) : (existing.nombre || '')).trim();
+    if (!cleanNombre) {
+      throw new Error('El nombre de la sub-área es obligatorio.');
+    }
+
+    const targetSede = (sede !== undefined ? String(sede) : (existing.sede || '')).trim();
+    if (!targetSede) {
+      throw new Error('Debes seleccionar una sede para la sub-área.');
+    }
+    const targetSedeId = sedeId !== undefined ? (sedeId || '') : (existing.sedeId || '');
+    const targetArea = (area !== undefined ? String(area || '') : (existing.area || '')).trim();
+    const targetAreaId = areaId !== undefined ? (areaId || '') : (existing.areaId || '');
+
+    const duplicate = current.find(s =>
+      s.id !== id &&
+      normalizeAssetStr(s.sede) === normalizeAssetStr(targetSede) &&
+      normalizeAssetStr(s.area) === normalizeAssetStr(targetArea) &&
+      normalizeAssetStr(s.nombre) === normalizeAssetStr(cleanNombre)
+    );
+    if (duplicate) {
+      throw new Error(`Ya existe una sub-área llamada "${cleanNombre}" en esa sede y área.`);
+    }
+
+    const updatedItem = {
+      ...existing,
+      nombre: cleanNombre,
+      sede: targetSede,
+      sedeId: targetSedeId,
+      area: targetArea,
+      areaId: targetAreaId,
+      updatedAt: new Date().toISOString(),
+      updatedBy: currentUser?.username || ''
+    };
+
+    const updated = current.map(s => (s.id === id ? updatedItem : s));
+    saveLocalData(LOCAL_SUBAREAS_KEY, updated, 'erp_activos_subareas_changed');
+
+    enqueueAssetWrite('activos_subareas', id, updatedItem);
+    return updatedItem;
   },
 
   async deleteSubarea(id, currentUser) {

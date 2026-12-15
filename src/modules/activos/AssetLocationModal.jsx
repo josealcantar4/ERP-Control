@@ -57,8 +57,7 @@ export function AssetLocationModal({
   const availableSubareas = useMemo(() => {
     return subareas.filter(sb => {
       if (normalizeAssetStr(sb.sede) !== normalizeAssetStr(sede)) return false;
-      if (!area) return true;
-      return !sb.area || normalizeAssetStr(sb.area) === normalizeAssetStr(area);
+      return normalizeAssetStr(sb.area) === normalizeAssetStr(area);
     });
   }, [subareas, sede, area]);
 
@@ -219,6 +218,8 @@ export function AssetLocationModal({
                 <div className="flex items-center gap-2 pt-1">
                   <FloatingInput
                     label="Nueva sub-área"
+                    suppressAutofillBar
+                    enterKeyHint="done"
                     value={quickNewSubarea}
                     onChange={(e) => setQuickNewSubarea(e.target.value)}
                     placeholder="Ej. Caja 1, Mostrador..."

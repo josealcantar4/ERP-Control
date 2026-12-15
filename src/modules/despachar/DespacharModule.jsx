@@ -54,6 +54,10 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
     const list = transferService.getLocalSolicitudes() || [];
     return list.filter(s => canUserDispatch(s, currentUser));
   });
+  const [liveDrafts, setLiveDrafts] = useState(() => {
+    const drafts = transferService.getLocalDrafts ? transferService.getLocalDrafts() : [];
+    return drafts.filter(d => canUserDispatch(d, currentUser));
+  });
   const [selectedSolicitud, setSelectedSolicitud] = useState(null);
   const [detailSolicitud, setDetailSolicitud] = useState(null);
   const [selectedFaltanteSolicitud, setSelectedFaltanteSolicitud] = useState(null);
@@ -358,7 +362,14 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       }
     });
 
-    return () => unsubscribe();
+    const unsubscribeDrafts = transferService.subscribeDispatchDrafts((drafts) => {
+      setLiveDrafts(drafts.filter(d => canUserDispatch(d, currentUser)));
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeDrafts();
+    };
   }, [currentUser, selectedSolicitud?.id, isAdmin]);
 
   const handleDeleteDraft = (e, sol) => {
@@ -504,7 +515,16 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
       s.estado === 'recibida_incompleta' ||
       (s.reporteFaltantes && s.reporteFaltantes.length > 0 && !s.resolucionFaltantes && s.estado !== 'cerrada_con_faltantes' && s.estado !== 'faltantes_despachados')
   );
-  const inProgressDrafts = solicitudes.filter(s => s.estado === 'borrador' && !isDirectDispatch(s));
+  const inProgressDrafts = useMemo(() => {
+    const fromCollection = liveDrafts.filter(s => s.estado === 'borrador' && !isDirectDispatch(s));
+    const seenIds = new Set(fromCollection.map(s => s.id));
+    const legacyFromSolicitudes = solicitudes.filter(
+      s => s.estado === 'borrador' && !isDirectDispatch(s) && !seenIds.has(s.id)
+    );
+    return [...fromCollection, ...legacyFromSolicitudes].sort(
+      (a, b) => new Date(b.fecha || 0).getTime() - new Date(a.fecha || 0).getTime()
+    );
+  }, [liveDrafts, solicitudes]);
   const completedSolicitudes = solicitudes.filter(
     s =>
       s.estado === 'completada' ||

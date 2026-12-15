@@ -100,9 +100,11 @@ export function AssetTagsModal({ isOpen, onClose, etiquetas = [], currentUser })
         </div>
 
         <div className="p-5 space-y-4 overflow-y-auto">
-          <form onSubmit={handleCreate} className="flex items-center gap-2 pt-1">
+          <form onSubmit={handleCreate} autoComplete="off" className="flex items-center gap-2 pt-1">
             <FloatingInput
               label="Nueva etiqueta o categoría"
+              suppressAutofillBar
+              enterKeyHint="send"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="Ej. Informático, Papelería, Gestión..."
@@ -138,6 +140,8 @@ export function AssetTagsModal({ isOpen, onClose, etiquetas = [], currentUser })
                     <div className="flex-1 flex items-center gap-2 pt-1">
                       <FloatingInput
                         label="Nombre de etiqueta"
+                        suppressAutofillBar
+                        enterKeyHint="done"
                         value={editingName}
                         onChange={(e) => setEditingName(e.target.value)}
                         maxLength={40}

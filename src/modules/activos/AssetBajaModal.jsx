@@ -376,6 +376,7 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
               label="Motivo de la baja o reemplazo"
               required
               multiline
+              suppressAutofillBar
               rows={2}
               value={motivo}
               onChange={(e) => setMotivo(e.target.value)}
@@ -400,6 +401,7 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
               {tipoBaja === 'baja_y_reemplazo' && scopeTipo === 'bien' && (
                 <FloatingInput
                   label="Nombre del nuevo bien"
+                  suppressAutofillBar
                   value={reemplazoNombre}
                   onChange={(e) => setReemplazoNombre(e.target.value)}
                   placeholder="Nombre del nuevo bien"
@@ -408,18 +410,21 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-0.5">
                 <FloatingInput
                   label="Marca (opcional)"
+                  suppressAutofillBar
                   value={reemplazoMarca}
                   onChange={(e) => setReemplazoMarca(e.target.value)}
                   placeholder="Marca"
                 />
                 <FloatingInput
                   label="Modelo (opcional)"
+                  suppressAutofillBar
                   value={reemplazoModelo}
                   onChange={(e) => setReemplazoModelo(e.target.value)}
                   placeholder="Modelo"
                 />
                 <FloatingInput
                   label="No. de serie (opcional)"
+                  suppressAutofillBar
                   value={reemplazoSerie}
                   onChange={(e) => setReemplazoSerie(e.target.value)}
                   placeholder="No. Serie"
@@ -443,6 +448,7 @@ export function AssetBajaModal({ isOpen, onClose, asset = null, currentUser }) {
                 </div>
                 <FloatingInput
                   label="Observaciones del reemplazo"
+                  suppressAutofillBar
                   value={reemplazoObservaciones}
                   onChange={(e) => setReemplazoObservaciones(e.target.value)}
                   placeholder="Observaciones del reemplazo"

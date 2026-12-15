@@ -80,21 +80,37 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
   const [activeTab, setActiveTab] = useState('captura');
   const [captureProductSearch, setCaptureProductSearch] = useState('');
 
-  const [historialList, setHistorialList] = useState([]);
+  const [rawSolicitudesList, setRawSolicitudesList] = useState([]);
+  const [userDraftsList, setUserDraftsList] = useState([]);
   const [historySearch, setHistorySearch] = useState('');
   const [historyLimit, setHistoryLimit] = useState(15);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState(false);
   const [isHistorialInitialLoading, setIsHistorialInitialLoading] = useState(false);
   const sentinelRef = useRef(null);
 
+  const historialList = useMemo(() => {
+    const draftIds = new Set(userDraftsList.map(d => d.id));
+    const merged = [
+      ...userDraftsList,
+      ...rawSolicitudesList.filter(s => s.estado !== 'borrador' || !draftIds.has(s.id))
+    ];
+    return merged.filter(s => {
+      if (!canUserViewInSolicitar(s, currentUser)) return false;
+      if (s.estado === 'borrador' && (!s.items || s.items.length === 0)) return false;
+      return true;
+    });
+  }, [userDraftsList, rawSolicitudesList, currentUser]);
+
   const handleSwitchTab = (newTab) => {
     if (newTab === activeTab) return;
     if (newTab === 'historial' && obsSaveDebounceRef.current) {
       clearTimeout(obsSaveDebounceRef.current);
       obsSaveDebounceRef.current = null;
+    }
+    if (newTab === 'historial') {
       const latest = currentDraftRef.current;
       if (latest?.items && latest.items.length > 0) {
-        transferService.saveDraft({ ...latest, folio: latest.folio || '' });
+        transferService.saveDraft({ ...latest, folio: latest.folio || '' }, { immediate: true });
       }
     }
     const direction = newTab === 'historial' ? 'forward' : 'back';
@@ -220,18 +236,16 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
     init();
 
     const unsubscribe = transferService.subscribeSolicitudes((list) => {
-      setHistorialList(
-        list.filter(s => {
-          if (!canUserViewInSolicitar(s, currentUser)) return false;
-          if (s.estado === 'borrador' && (!s.items || s.items.length === 0)) return false;
-          return true;
-        })
-      );
+      setRawSolicitudesList(list);
+    });
+    const unsubscribeDrafts = transferService.subscribeUserDrafts(currentUser, (drafts) => {
+      setUserDraftsList(drafts);
     });
     return () => {
       unsubSedes();
       unsubAreas();
       unsubscribe();
+      unsubscribeDrafts();
     };
   }, [currentUser]);
 
@@ -268,7 +282,7 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
     if (hasItems) {
       setSavingStatus('saving');
       try {
-        await transferService.saveDraft({ ...latest, folio: latest.folio || '' });
+        await transferService.saveDraft({ ...latest, folio: latest.folio || '' }, { immediate: true });
       } catch (_) {}
       setSavingStatus('saved');
     }
@@ -675,7 +689,8 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
       cancelText: 'Cancelar',
       onConfirm: async () => {
         closeDialog();
-        setHistorialList(prev => prev.filter(s => s.id !== sol.id));
+        setUserDraftsList(prev => prev.filter(s => s.id !== sol.id));
+        setRawSolicitudesList(prev => prev.filter(s => s.id !== sol.id));
 
         if (currentDraft?.id === sol.id) {
           setCurrentDraft(createEmptyDraft());
@@ -689,8 +704,13 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
         try {
           await transferService.deleteDraft(sol.id, currentUser);
         } catch (err) {
-          const fallback = transferService.getLocalSolicitudes().filter(s => canUserViewInSolicitar(s, currentUser));
-          setHistorialList(fallback);
+          const userKey = String(currentUser?.username || '').toLowerCase().trim();
+          setUserDraftsList(
+            transferService.getLocalDrafts().filter(
+              d => !isDirectDispatch(d) && (d.usuarioSolicitante || '').toLowerCase().trim() === userKey
+            )
+          );
+          setRawSolicitudesList(transferService.getLocalSolicitudes());
           setDialog({
             isOpen: true,
             type: 'alert',
@@ -1076,7 +1096,7 @@ export const SolicitarModule = React.memo(function SolicitarModule({ currentUser
                         if (isDraft && !isDirectDispatch(sol)) {
                           const prevLatest = currentDraftRef.current || currentDraft;
                           if (prevLatest?.id && prevLatest.id !== sol.id && prevLatest.items?.length > 0) {
-                            await transferService.saveDraft({ ...prevLatest, folio: prevLatest.folio || '' });
+                            await transferService.saveDraft({ ...prevLatest, folio: prevLatest.folio || '' }, { immediate: true });
                           }
                           setCurrentDraft({
                             ...sol,

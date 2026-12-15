@@ -12,6 +12,7 @@ import { DespacharModule } from './modules/despachar';
 import { RecibirModule } from './modules/recibir';
 import { MaterialModule, materialService } from './modules/material';
 import { ActivosModule, activosService } from './modules/activos';
+import { InventarioModule } from './modules/inventario';
 import {
   AppleNavbar,
   AppSidebar,
@@ -78,14 +79,16 @@ export default function App() {
 
   useEffect(() => {
     if (!currentUser) return;
-    const unsubPrefs = userPreferencesService.subscribeUserPreferences(currentUser, (newPrefs) => {
-      setUserPreferences(newPrefs);
-    });
-    const unsubUser = userService.subscribeCurrentUser(currentUser, (updatedUser) => {
-      setCurrentUser(updatedUser);
-    });
+    const unsubUser = userService.subscribeCurrentUser(
+      currentUser,
+      (updatedUser) => {
+        setCurrentUser(updatedUser);
+      },
+      (newPrefs) => {
+        setUserPreferences(newPrefs);
+      }
+    );
     return () => {
-      if (unsubPrefs) unsubPrefs();
       if (unsubUser) unsubUser();
     };
   }, [currentUser?.id, currentUser?.username]);
@@ -118,15 +121,36 @@ export default function App() {
     return [...transferNotifications, ...materialNotifications];
   }, [transferNotifications, materialNotifications]);
 
+  const hasMaterialAccess = Boolean(
+    currentUser && (
+      currentUser.username?.toLowerCase() === 'administrador' ||
+      currentUser.roles?.includes('admin') ||
+      currentUser.roles?.includes('material')
+    )
+  );
+
+  useEffect(() => {
+    if (!currentUsername) {
+      setMaterialNotifications([]);
+      return;
+    }
+    if (!hasMaterialAccess) {
+      setMaterialNotifications([]);
+      return;
+    }
+    const unsubMaterial = materialService.subscribeMateriales((items) => {
+      const active = currentUserRef.current;
+      if (!active) return;
+      const notifs = materialService.calculateNotifications(items, active);
+      setMaterialNotifications(notifs);
+    });
+    return () => {
+      if (unsubMaterial) unsubMaterial();
+    };
+  }, [currentUsername, hasMaterialAccess]);
+
   useEffect(() => {
     if (currentUsername) {
-      const unsubMaterial = materialService.subscribeMateriales((items) => {
-        const active = currentUserRef.current;
-        if (!active) return;
-        const notifs = materialService.calculateNotifications(items, active);
-        setMaterialNotifications(notifs);
-      });
-
       const unsubSolicitudes = transferService.subscribeSolicitudes((solicitudes) => {
         const active = currentUserRef.current;
         if (!active) return;
@@ -138,14 +162,12 @@ export default function App() {
       const unsubRelated = catalogService.subscribeRelatedCodes();
 
       return () => {
-        if (unsubMaterial) unsubMaterial();
         if (unsubSolicitudes) unsubSolicitudes();
         if (unsubClean) unsubClean();
         if (unsubRelated) unsubRelated();
       };
     } else {
       transferService.resetSolicitudesSubscription();
-      setMaterialNotifications([]);
       setTransferNotifications([]);
     }
   }, [currentUsername]);
@@ -155,10 +177,14 @@ export default function App() {
     setTransferNotifications(
       transferService.calculateTransferNotifications(transferService.getLocalSolicitudes(), currentUser)
     );
-    setMaterialNotifications(
-      materialService.calculateNotifications(materialService.getLocalMateriales(), currentUser)
-    );
-  }, [currentUser]);
+    if (hasMaterialAccess) {
+      setMaterialNotifications(
+        materialService.calculateNotifications(materialService.getLocalMateriales(), currentUser)
+      );
+    } else {
+      setMaterialNotifications([]);
+    }
+  }, [currentUser, hasMaterialAccess]);
 
   useEffect(() => {
     const handleDismissed = (e) => {
@@ -484,7 +510,7 @@ export default function App() {
         const storedScreen = localStorage.getItem('currentScreen');
         let targetScreen = 'dashboard';
 
-        if (pushScreen && ['solicitar', 'despachar', 'recibir', 'material', 'activos', 'admin'].includes(pushScreen)) {
+        if (pushScreen && ['solicitar', 'despachar', 'recibir', 'material', 'activos', 'inventario-fisico', 'admin'].includes(pushScreen)) {
           targetScreen = pushScreen;
           window.history.replaceState({}, '', '/');
         } else if (storedScreen) {
@@ -494,6 +520,7 @@ export default function App() {
           else if (savedUser.roles[0] === 'despachar') targetScreen = 'despachar';
           else if (savedUser.roles[0] === 'material') targetScreen = 'material';
           else if (savedUser.roles[0] === 'activos') targetScreen = 'activos';
+          else if (savedUser.roles[0] === 'inventario_fisico') targetScreen = 'inventario-fisico';
           else if (savedUser.roles[0] === 'admin') targetScreen = 'admin';
         }
 
@@ -553,6 +580,7 @@ export default function App() {
         else if (user.roles[0] === 'despachar') targetScreen = 'despachar';
         else if (user.roles[0] === 'material') targetScreen = 'material';
         else if (user.roles[0] === 'activos') targetScreen = 'activos';
+        else if (user.roles[0] === 'inventario_fisico') targetScreen = 'inventario-fisico';
         else if (user.roles[0] === 'admin') targetScreen = 'admin';
       }
       setCurrentScreen(targetScreen);
@@ -585,6 +613,7 @@ export default function App() {
     setIsLoggingOut(true);
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
 
+    transferService.flushPendingDraftsOnLogout();
     await pushNotificationService.unregisterPushToken();
     userService.logout();
     transferService.resetSolicitudesSubscription();
@@ -782,6 +811,12 @@ export default function App() {
               currentUser={currentUser}
               onBack={() => navigateTo('dashboard')}
               onRefresh={handleRefreshActivos}
+            />
+          )}
+          {currentScreen === 'inventario-fisico' && (
+            <InventarioModule
+              currentUser={currentUser}
+              onBack={() => navigateTo('dashboard')}
             />
           )}
           {currentScreen === 'admin' && (

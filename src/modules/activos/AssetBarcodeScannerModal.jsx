@@ -155,7 +155,10 @@ export function AssetBarcodeScannerModal({
   onClose,
   bienes = [],
   onAssetMatched,
-  onRawCodeScanned = null
+  onRawCodeScanned = null,
+  onLookupRemoteCode = null,
+  hasMoreRemote = false,
+  onLoadAllForSearch = null
 }) {
   const { shouldRender, isClosing } = useModalAnimation({ isOpen, onClose });
   const scannerRef = useRef(null);
@@ -165,13 +168,15 @@ export function AssetBarcodeScannerModal({
   const bienesRef = useRef(bienes);
   const onAssetMatchedRef = useRef(onAssetMatched);
   const onRawCodeScannedRef = useRef(onRawCodeScanned);
+  const onLookupRemoteCodeRef = useRef(onLookupRemoteCode);
   const focusResetTimerRef = useRef(null);
 
   useEffect(() => {
     bienesRef.current = bienes;
     onAssetMatchedRef.current = onAssetMatched;
     onRawCodeScannedRef.current = onRawCodeScanned;
-  }, [bienes, onAssetMatched, onRawCodeScanned]);
+    onLookupRemoteCodeRef.current = onLookupRemoteCode;
+  }, [bienes, onAssetMatched, onRawCodeScanned, onLookupRemoteCode]);
 
   const [cameraError, setCameraError] = useState('');
   const [isStarting, setIsStarting] = useState(false);
@@ -246,7 +251,7 @@ export function AssetBarcodeScannerModal({
     }
   }, []);
 
-  const handleDecodedCode = useCallback((decodedText) => {
+  const handleDecodedCode = useCallback(async (decodedText) => {
     const clean = String(decodedText || '').replace(/[\r\n\t\0]/g, '').trim();
     if (!clean) return;
 
@@ -272,7 +277,27 @@ export function AssetBarcodeScannerModal({
         try { navigator.vibrate(50); } catch { /* noop */ }
       }
       onAssetMatchedRef.current?.(match, clean);
-    } else {
+      return;
+    }
+
+    if (onLookupRemoteCodeRef.current) {
+      setScanFeedback(`Buscando "${clean}" en el resto del inventario...`);
+      try {
+        const remoteMatch = await onLookupRemoteCodeRef.current(clean);
+        if (remoteMatch && mountedRef.current) {
+          playCheckSound();
+          if (navigator.vibrate) {
+            try { navigator.vibrate(50); } catch { /* noop */ }
+          }
+          onAssetMatchedRef.current?.(remoteMatch, clean);
+          return;
+        }
+      } catch {
+        // continuar con el aviso estándar
+      }
+    }
+
+    if (mountedRef.current) {
       setScanFeedback(`Código "${clean}" leído, sin coincidencia exacta en bienes visibles.`);
     }
   }, []);
@@ -744,8 +769,17 @@ export function AssetBarcodeScannerModal({
             {manualQuery.trim() && (
               <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-2xl">
                 {quickResults.length === 0 ? (
-                  <div className="p-4 text-center text-xs text-slate-400">
-                    No hay bienes coincidentes con "{manualQuery}".
+                  <div className="p-4 text-center text-xs text-slate-400 space-y-2">
+                    <p>No hay bienes coincidentes con "{manualQuery}".</p>
+                    {hasMoreRemote && onLoadAllForSearch && (
+                      <button
+                        type="button"
+                        onClick={onLoadAllForSearch}
+                        className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Cargar registros restantes y buscar
+                      </button>
+                    )}
                   </div>
                 ) : (
                   quickResults.map((asset) => (

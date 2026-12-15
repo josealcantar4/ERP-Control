@@ -19,6 +19,10 @@ service cloud.firestore {
       allow read, write: if isAuthenticated();
     }
 
+    match /borradores_solicitudes/{document} {
+      allow read, write: if isAuthenticated();
+    }
+
     match /sedes/{document} {
       allow read, write: if isAuthenticated();
     }
@@ -69,6 +73,50 @@ service cloud.firestore {
 
     match /fcm_tokens/{tokenId} {
       allow read, write: if isAuthenticated();
+    }
+
+    match /inventarios/{codigoSesion} {
+      function invSessionData() {
+        return get(/databases/$(database)/documents/inventarios/$(codigoSesion)).data;
+      }
+
+      function isInvHost() {
+        return isAuthenticated() && (
+          invSessionData().hostUid == request.auth.uid ||
+          request.auth.token.email == 'administrador@erp-control.internal'
+        );
+      }
+
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.resource.data.hostUid == request.auth.uid;
+      allow update: if isAuthenticated() && (
+        resource.data.hostUid == request.auth.uid ||
+        request.auth.token.email == 'administrador@erp-control.internal' ||
+        request.resource.data.estado == resource.data.estado
+      );
+      allow delete: if isAuthenticated() && (
+        resource.data.hostUid == request.auth.uid ||
+        request.auth.token.email == 'administrador@erp-control.internal'
+      );
+
+      match /paquete/{chunkId} {
+        allow read: if isAuthenticated();
+        allow write, delete: if isInvHost();
+      }
+
+      match /conteos_bloques/{bloqueId} {
+        allow read: if isAuthenticated();
+        allow write, delete: if isAuthenticated() && (
+          invSessionData().hostUid == request.auth.uid ||
+          invSessionData().bloques[bloqueId].asignadoUid == request.auth.uid ||
+          request.auth.token.email == 'administrador@erp-control.internal'
+        );
+      }
+
+      match /cierre/{docId} {
+        allow read: if isAuthenticated();
+        allow write, delete: if isInvHost();
+      }
     }
 
     match /{document=**} {

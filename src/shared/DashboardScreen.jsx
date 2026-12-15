@@ -3,7 +3,7 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { SendHorizontal, Boxes, ChevronRight, PackageOpen, Database, ClipboardCheck, Archive } from 'lucide-react';
+import { SendHorizontal, Boxes, ChevronRight, PackageOpen, Database, ClipboardCheck, Archive, ClipboardList } from 'lucide-react';
 import { transferService, canUserReceive, canUserDispatch } from '../modules/transferencias';
 import { materialService } from '../modules/material/materialService';
 
@@ -16,29 +16,34 @@ export const DashboardScreen = React.memo(function DashboardScreen({ currentUser
   const isAdminRole = isRootAdmin || currentUser?.roles?.includes('admin');
   const hasMaterial = currentUser?.roles?.includes('material') || isAdminRole;
   const hasActivos = currentUser?.roles?.includes('activos') || isRootAdmin;
+  const hasInventarioFisico = currentUser?.roles?.includes('inventario_fisico') || isAdminRole;
   const hasCatalog = currentUser?.roles?.includes('catalogo') || isAdminRole;
 
   useEffect(() => {
     const unsub = transferService.subscribeSolicitudes((list) => {
       setSolicitudes(list);
     });
-    const unsubMat = materialService.subscribeMateriales((list) => {
-      setMateriales(list);
-    });
 
+    const handleMaterialChanged = () => {
+      setMateriales(materialService.getLocalMateriales());
+    };
     const handleNotifUpdate = () => {
       setSolicitudes(transferService.getLocalSolicitudes() || []);
     };
+
+    window.addEventListener('erp_material_changed', handleMaterialChanged);
     window.addEventListener('erp_notifications_updated', handleNotifUpdate);
 
     return () => {
       if (unsub) unsub();
-      if (unsubMat) unsubMat();
+      window.removeEventListener('erp_material_changed', handleMaterialChanged);
       window.removeEventListener('erp_notifications_updated', handleNotifUpdate);
     };
   }, []);
 
-  const pendingMaterialAlerts = materialService.calculateNotifications(materiales, currentUser).length;
+  const pendingMaterialAlerts = hasMaterial
+    ? materialService.calculateNotifications(materiales, currentUser).length
+    : 0;
   const entrantesCount = solicitudes.filter(s => canUserReceive(s, currentUser)).length;
   const pendientesDespachoCount = solicitudes.filter(
     s => (s.estado === 'enviada' || s.estado === 'en_despacho') && canUserDispatch(s, currentUser)
@@ -67,7 +72,7 @@ export const DashboardScreen = React.memo(function DashboardScreen({ currentUser
         </p>
       </div>
 
-      <div className={`grid gap-4 ${hasSolicitar || hasDespachar || hasMaterial || hasActivos || hasCatalog ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
+      <div className={`grid gap-4 ${hasSolicitar || hasDespachar || hasMaterial || hasActivos || hasInventarioFisico || hasCatalog ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'}`}>
         {hasSolicitar && (
           <div
             onClick={() => onNavigate('solicitar')}
@@ -212,6 +217,31 @@ export const DashboardScreen = React.memo(function DashboardScreen({ currentUser
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
                 Control de bienes muebles, paquetes, etiquetas con código de barras, bajas y reportes.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {hasInventarioFisico && (
+          <div
+            onClick={() => onNavigate('inventario-fisico')}
+            className="group relative bg-white dark:bg-slate-900 rounded-3xl p-5 sm:p-6 border border-slate-200/80 dark:border-slate-800 shadow-sm hover:shadow-xl hover:border-rose-400/80 dark:hover:border-rose-500/50 transition-all duration-300 cursor-pointer flex flex-col justify-between min-h-[170px] sm:min-h-[185px] active:scale-[0.985] ios-card-hover"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl bg-gradient-to-tr from-rose-600 to-pink-500 text-white flex items-center justify-center shadow-lg shadow-rose-500/20 group-hover:scale-105 transition-transform shrink-0">
+                <ClipboardList className="w-6 h-6 sm:w-7 sm:h-7" />
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <ChevronRight className="w-6 h-6 text-slate-400 dark:text-slate-500 group-hover:text-rose-600 dark:group-hover:text-rose-400 group-active:text-rose-600 dark:group-active:text-rose-400 group-hover:translate-x-1 group-active:translate-x-1 transition-all duration-200 shrink-0" />
+              </div>
+            </div>
+
+            <div className="mt-4">
+              <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight group-hover:text-rose-600 dark:group-hover:text-rose-400 transition-colors">
+                Inventario Físico
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                Conteo físico de productos por bloques en equipo, conciliación contra POS y reportes.
               </p>
             </div>
           </div>

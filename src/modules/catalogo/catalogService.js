@@ -42,7 +42,7 @@ const STORAGE_KEY_LAST_FINGERPRINT = 'erp_catalog_last_fingerprint';
 const STORAGE_KEY_EXCEL_ROWS = 'erp_catalog_excel_rows';
 const STORAGE_KEY_DUPLICATES = 'erp_catalog_duplicates_count';
 const STORAGE_KEY_CODE_VERSION = 'erp_catalog_code_version';
-const CURRENT_CODE_VERSION = 'v6_active_only_col_o';
+const CURRENT_CODE_VERSION = 'v7_dept_col_p';
 const STORAGE_KEY_RELATED = 'erp_catalog_related_codes';
 const STORAGE_KEY_CLEAN_CURSOR = 'erp_clean_catalog_last_updated_at';
 const STORAGE_KEY_INACTIVE_CODES = 'erp_catalog_inactive_codes';
@@ -667,8 +667,15 @@ export const catalogService = {
     const totalExcelDataRows = Math.max(0, rawRows.length - startRow);
 
     let activoColIdx = -1;
+    let deptColIdx = -1;
+    const normHdr = (v) =>
+      typeof v === 'string'
+        ? v.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        : '';
+
     if (startRow === 1 && Array.isArray(rawRows[0])) {
-      activoColIdx = rawRows[0].findIndex(h => typeof h === 'string' && /^activo$/i.test(h.trim()));
+      activoColIdx = rawRows[0].findIndex(h => normHdr(h) === 'activo');
+      deptColIdx = rawRows[0].findIndex(h => normHdr(h) === 'departamento');
     }
     if (activoColIdx === -1) {
       const hasColOStatus = rawRows
@@ -676,6 +683,14 @@ export const catalogService = {
         .some(r => Array.isArray(r) && r.length > 14 && /^[AI]$/i.test(String(r[14] ?? '').trim()));
       if (hasColOStatus) {
         activoColIdx = 14;
+      }
+    }
+    if (deptColIdx === -1) {
+      const hasColPDept = rawRows
+        .slice(startRow, startRow + 100)
+        .some(r => Array.isArray(r) && r.length > 15 && String(r[15] ?? '').trim().length > 0);
+      if (hasColPDept) {
+        deptColIdx = 15;
       }
     }
 
@@ -707,6 +722,7 @@ export const catalogService = {
       if (!cleanCode) continue;
 
       const cleanDesc = String(rawDesc).trim().toUpperCase();
+      const rawDept = deptColIdx >= 0 ? String(row[deptColIdx] ?? '').trim() : '';
 
       if (activoColIdx >= 0) {
         const statusVal = String(row[activoColIdx] ?? '').trim().toUpperCase();
@@ -725,7 +741,8 @@ export const catalogService = {
           seenCodes.add(cleanCode);
           validItems.push({
             codigo: cleanCode,
-            descripcion: cleanDesc
+            descripcion: cleanDesc,
+            departamento: rawDept
           });
         }
       }
@@ -1892,5 +1909,36 @@ export const catalogService = {
       console.error('Error ejecutando searchMedicines localmente:', error);
       return [];
     }
+  },
+
+  /**
+   * Construye un índice rápido en memoria (EAN -> departamento + descripción y códigos relacionados)
+   * para cruces masivos locales sin consultar Firestore.
+   */
+  async getBaseDepartmentIndex() {
+    const [baseItems, relatedItems] = await Promise.all([
+      getAllLocalItems(STORE_BASE),
+      this.getRelatedCodes().catch(() => [])
+    ]);
+
+    const baseMap = new Map();
+    for (const item of baseItems) {
+      if (!item || !item.codigo) continue;
+      baseMap.set(String(item.codigo), {
+        descripcion: item.descripcion || '',
+        departamento: item.departamento || ''
+      });
+    }
+
+    const relatedMap = new Map();
+    for (const rel of relatedItems) {
+      if (!rel || !rel.codigo || !rel.codigoMaestro) continue;
+      relatedMap.set(String(rel.codigo), {
+        codigoMaestro: String(rel.codigoMaestro),
+        descripcion: rel.descripcion || ''
+      });
+    }
+
+    return { baseMap, relatedMap };
   }
 };

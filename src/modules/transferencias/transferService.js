@@ -4,29 +4,106 @@
 
 import { db, auth, isFirebaseConfigured } from '../../config/firebase';
 import {
-  collection, doc, setDoc, getDoc, deleteDoc, onSnapshot, query, orderBy, getDocs, limit, where
+  collection, doc, setDoc, getDoc, deleteDoc, onSnapshot, query, orderBy, getDocs, limit, where, writeBatch
 } from 'firebase/firestore';
 import { catalogService } from '../catalogo/catalogService';
 import { soundSettingsService } from '../../shared/soundSettingsService';
 
 const LOCAL_STORAGE_KEY = 'erp_control_solicitudes';
+const LEGACY_DRAFTS_STORAGE_KEY = 'erp_control_borradores';
+const LEGACY_DELETED_DRAFTS_KEY = 'erp_deleted_borradores_ids';
+const LEGACY_PENDING_DRAFTS_SYNC_KEY = 'erp_pending_sync_borradores';
+const DRAFTS_STORAGE_KEY_PREFIX = 'erp_control_borradores_';
+const DELETED_DRAFTS_KEY_PREFIX = 'erp_deleted_borradores_ids_';
+const PENDING_DRAFTS_SYNC_KEY_PREFIX = 'erp_pending_sync_borradores_';
 const DELETED_SOLICITUDES_STORAGE_KEY = 'erp_deleted_solicitudes_ids';
 const PENDING_SYNC_STORAGE_KEY = 'erp_pending_sync_solicitudes';
+const PENDING_DRAFT_CLEANUP_ON_SEND_KEY = 'erp_pending_draft_cleanup_on_send';
 
 const activePendingSyncCallbacks = new Set();
 const inFlightWrites = new Map();
 const pendingDraftTimers = new Map();
+const inFlightDraftWrites = new Map();
+const lastSyncedDraftSigs = new Map();
+const remoteBorradoresIds = new Set();
+const migratedDraftOwners = new Set();
 const pendingPocaTimers = new Map();
 const remoteHasPendingMap = new Map();
 const IN_FLIGHT_WRITE_TIMEOUT_MS = 120000;
-const DRAFT_CLOUD_DEBOUNCE_MS = 3500;
+const FIRST_DRAFT_CLOUD_DEBOUNCE_MS = 3000;
+const DRAFT_CLOUD_INTERVAL_MS = 18000;
 const POCA_CLOUD_DEBOUNCE_MS = 1200;
 let cachedPendingSyncMap = null;
+let cachedPendingDraftSyncMap = null;
+let cachedDraftsList = null;
+let cachedDraftOwnerKey = '';
 let pendingSyncRetryTimer = null;
+
+function normalizeDraftUserKey(rawUsername) {
+  return String(rawUsername || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/[^a-z0-9_-]/g, '_');
+}
+
+function getActiveDraftOwnerKey(explicitUsername = '') {
+  if (explicitUsername) return normalizeDraftUserKey(explicitUsername);
+  if (cachedActiveUser?.username) return normalizeDraftUserKey(cachedActiveUser.username);
+  try {
+    const raw = localStorage.getItem('erp_current_user');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.username) return normalizeDraftUserKey(parsed.username);
+    }
+  } catch (_) {}
+  return '';
+}
+
+function getDraftOwnerKeyFromObj(draft) {
+  if (!draft) return '';
+  const rawOwner = isDirectDispatch(draft)
+    ? (draft.usuarioDespacho || draft.usuarioSolicitante || '')
+    : (draft.usuarioSolicitante || draft.usuarioDespacho || '');
+  return normalizeDraftUserKey(rawOwner);
+}
+
+function syncDraftOwnerCacheScope(userKey) {
+  if (userKey !== cachedDraftOwnerKey) {
+    cachedDraftOwnerKey = userKey;
+    cachedDraftsList = null;
+    cachedPendingDraftSyncMap = null;
+  }
+}
 
 function computePayloadSignature(sanitized) {
   try {
     return JSON.stringify(sanitized);
+  } catch {
+    return '';
+  }
+}
+
+function computeDraftContentSignature(draft) {
+  if (!draft) return '';
+  try {
+    const clean = cleanForFirestore({
+      id: draft.id || '',
+      folio: draft.folio || '',
+      sucursalOrigen: draft.sucursalOrigen || '',
+      sucursalDestino: draft.sucursalDestino || '',
+      areaOrigen: draft.areaOrigen || '',
+      areaDestino: draft.areaDestino || '',
+      observaciones: draft.observaciones || '',
+      observacionesDespacho: draft.observacionesDespacho || '',
+      motivo: draft.motivo || '',
+      notas: draft.notas || '',
+      tipo: draft.tipo || '',
+      sinSolicitud: Boolean(draft.sinSolicitud),
+      esDespachoDirecto: Boolean(draft.esDespachoDirecto),
+      items: draft.items || []
+    });
+    return JSON.stringify(clean);
   } catch {
     return '';
   }
@@ -218,6 +295,142 @@ function ensurePendingSyncRetryLoop() {
   }
 }
 
+function getPendingDraftCleanupSet() {
+  try {
+    const raw = localStorage.getItem(PENDING_DRAFT_CLEANUP_ON_SEND_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function markPendingDraftCleanupOnSend(id) {
+  if (!id) return;
+  try {
+    const set = getPendingDraftCleanupSet();
+    set.add(id);
+    localStorage.setItem(PENDING_DRAFT_CLEANUP_ON_SEND_KEY, JSON.stringify(Array.from(set)));
+  } catch (_) {}
+}
+
+function clearPendingDraftCleanupOnSend(id) {
+  if (!id) return;
+  try {
+    const set = getPendingDraftCleanupSet();
+    if (set.delete(id)) {
+      localStorage.setItem(PENDING_DRAFT_CLEANUP_ON_SEND_KEY, JSON.stringify(Array.from(set)));
+    }
+  } catch (_) {}
+}
+
+function getDeletedDraftsIds(explicitUsername = '') {
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return new Set();
+  const key = `${DELETED_DRAFTS_KEY_PREFIX}${userKey}`;
+  const merged = new Set();
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) arr.forEach(id => id && merged.add(id));
+    }
+    const legacyRaw = localStorage.getItem(LEGACY_DELETED_DRAFTS_KEY);
+    if (legacyRaw) {
+      const legacyArr = JSON.parse(legacyRaw);
+      if (Array.isArray(legacyArr)) legacyArr.forEach(id => id && merged.add(id));
+    }
+  } catch {
+    return merged;
+  }
+  return merged;
+}
+
+function markDraftAsDeleted(id, explicitUsername = '') {
+  if (!id) return;
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return;
+  try {
+    const set = getDeletedDraftsIds(userKey);
+    set.add(id);
+    localStorage.setItem(`${DELETED_DRAFTS_KEY_PREFIX}${userKey}`, JSON.stringify(Array.from(set).slice(-200)));
+  } catch (_) {}
+}
+
+function unmarkDraftAsDeleted(id, explicitUsername = '') {
+  if (!id) return;
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return;
+  try {
+    const set = getDeletedDraftsIds(userKey);
+    if (set.delete(id)) {
+      localStorage.setItem(`${DELETED_DRAFTS_KEY_PREFIX}${userKey}`, JSON.stringify(Array.from(set)));
+    }
+  } catch (_) {}
+}
+
+function loadPendingDraftSyncMap(explicitUsername = '') {
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return new Map();
+  syncDraftOwnerCacheScope(userKey);
+
+  if (cachedPendingDraftSyncMap instanceof Map) {
+    return cachedPendingDraftSyncMap;
+  }
+  const map = new Map();
+  try {
+    const raw = localStorage.getItem(`${PENDING_DRAFTS_SYNC_KEY_PREFIX}${userKey}`);
+    if (raw) {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object') {
+        Object.entries(obj).forEach(([id, ts]) => {
+          if (id) map.set(id, Number(ts) || Date.now());
+        });
+      }
+    }
+  } catch (_) {}
+  cachedPendingDraftSyncMap = map;
+  return map;
+}
+
+function savePendingDraftSyncMap(map, explicitUsername = '') {
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return;
+  syncDraftOwnerCacheScope(userKey);
+  cachedPendingDraftSyncMap = map;
+  try {
+    const obj = {};
+    map.forEach((ts, id) => {
+      obj[id] = ts;
+    });
+    localStorage.setItem(`${PENDING_DRAFTS_SYNC_KEY_PREFIX}${userKey}`, JSON.stringify(obj));
+  } catch (_) {}
+}
+
+function markDraftPendingSync(id, timestamp = Date.now(), explicitUsername = '') {
+  if (!id) return;
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return;
+  const map = loadPendingDraftSyncMap(userKey);
+  const prev = map.get(id) || 0;
+  map.set(id, Math.max(prev, timestamp));
+  savePendingDraftSyncMap(map, userKey);
+}
+
+function clearDraftPendingSync(id, writeTimestamp = Infinity, explicitUsername = '') {
+  if (!id) return;
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return;
+  const map = loadPendingDraftSyncMap(userKey);
+  if (!map.has(id)) return;
+  const recordedTs = map.get(id) || 0;
+  if (recordedTs <= writeTimestamp) {
+    map.delete(id);
+    savePendingDraftSyncMap(map, userKey);
+  }
+}
+
 function cancelDraftFirestoreWrite(solicitudId) {
   if (!solicitudId) return;
   const timerId = pendingDraftTimers.get(solicitudId);
@@ -249,19 +462,110 @@ function schedulePocaFirestoreWrite(solicitudId) {
   pendingPocaTimers.set(solicitudId, timerId);
 }
 
-function scheduleDraftFirestoreWrite(solicitudId, payload) {
-  if (!isFirebaseConfigured || !solicitudId || !payload) return;
-  cancelDraftFirestoreWrite(solicitudId);
-  const timerId = setTimeout(() => {
-    const localLatest = getLocalSolicitudes().find(s => s.id === solicitudId);
-    if (localLatest && localLatest.estado && localLatest.estado !== 'borrador') {
-      pendingDraftTimers.delete(solicitudId);
-      return;
-    }
-    queueFirestoreWrite(solicitudId, localLatest || payload);
-    pendingDraftTimers.delete(solicitudId);
-  }, DRAFT_CLOUD_DEBOUNCE_MS);
-  pendingDraftTimers.set(solicitudId, timerId);
+function flushDraftToCloud(draftId, fallbackPayload = null, options = {}) {
+  if (!isFirebaseConfigured || !draftId) return;
+  const localDraft = getLocalDrafts().find(d => d.id === draftId) || fallbackPayload;
+  const ownerKey = getDraftOwnerKeyFromObj(localDraft) || getActiveDraftOwnerKey();
+
+  if (
+    getDeletedDraftsIds(ownerKey).has(draftId) ||
+    getPendingDraftCleanupSet().has(draftId) ||
+    getDeletedSolicitudesIds().has(draftId)
+  ) {
+    clearDraftPendingSync(draftId, Infinity, ownerKey);
+    return;
+  }
+
+  // Verificar que no exista ya como orden enviada/despachada en solicitudes
+  const existingOrder = getLocalSolicitudes().find(s => s.id === draftId && s.estado && s.estado !== 'borrador');
+  if (existingOrder) {
+    clearDraftPendingSync(draftId, Infinity, ownerKey);
+    return;
+  }
+
+  if (!localDraft || !Array.isArray(localDraft.items) || localDraft.items.length === 0) {
+    clearDraftPendingSync(draftId, Infinity, ownerKey);
+    return;
+  }
+
+  const contentSig = computeDraftContentSignature(localDraft);
+  if (!options.force && lastSyncedDraftSigs.get(draftId) === contentSig) {
+    clearDraftPendingSync(draftId, Number(localDraft.draftUpdatedAt || Date.now()), ownerKey);
+    return;
+  }
+
+  if (!auth?.currentUser || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    markDraftPendingSync(draftId, Number(localDraft.draftUpdatedAt || Date.now()), ownerKey);
+    return;
+  }
+
+  const inFlight = inFlightDraftWrites.get(draftId);
+  if (!options.force && inFlight && !inFlight.settled && inFlight.sig === contentSig && Date.now() - inFlight.startedAt < IN_FLIGHT_WRITE_TIMEOUT_MS) {
+    return;
+  }
+
+  const writeTs = Number(localDraft.draftUpdatedAt || Date.now());
+  const sanitized = cleanForFirestore({
+    ...localDraft,
+    estado: 'borrador',
+    draftUpdatedAt: writeTs
+  });
+
+  inFlightDraftWrites.set(draftId, { ts: writeTs, startedAt: Date.now(), settled: false, sig: contentSig });
+
+  setDoc(doc(db, 'borradores_solicitudes', draftId), sanitized, { merge: true })
+    .then(() => {
+      const cur = inFlightDraftWrites.get(draftId);
+      if (cur && cur.ts === writeTs) {
+        inFlightDraftWrites.delete(draftId);
+      }
+      lastSyncedDraftSigs.set(draftId, contentSig);
+      remoteBorradoresIds.add(draftId);
+      clearDraftPendingSync(draftId, writeTs, ownerKey);
+    })
+    .catch((err) => {
+      const cur = inFlightDraftWrites.get(draftId);
+      if (cur && cur.ts === writeTs) {
+        inFlightDraftWrites.set(draftId, { ...cur, settled: true, failed: true });
+      }
+      markDraftPendingSync(draftId, writeTs, ownerKey);
+      console.warn('[Draft Sync] Borrador en cola local, se publicará al recuperar conexión:', draftId, err);
+    });
+}
+
+function scheduleDraftFirestoreWrite(draftId, payload, options = {}) {
+  if (!draftId || !payload) return;
+  const updatedAt = Number(payload.draftUpdatedAt || Date.now());
+  markDraftPendingSync(draftId, updatedAt);
+
+  if (!isFirebaseConfigured) return;
+
+  if (options.immediate) {
+    cancelDraftFirestoreWrite(draftId);
+    flushDraftToCloud(draftId, payload, options);
+    return;
+  }
+
+  const isFirstCloudSync = !lastSyncedDraftSigs.has(draftId) && !remoteBorradoresIds.has(draftId);
+  if (isFirstCloudSync) {
+    // Primer respaldo rápido (~3s) al iniciar un borrador para que aparezca pronto en Despachar
+    cancelDraftFirestoreWrite(draftId);
+    const fastTimer = setTimeout(() => {
+      pendingDraftTimers.delete(draftId);
+      flushDraftToCloud(draftId, payload);
+    }, FIRST_DRAFT_CLOUD_DEBOUNCE_MS);
+    pendingDraftTimers.set(draftId, fastTimer);
+    return;
+  }
+
+  // En ediciones continuas: respetar intervalo de 18s sin resetearlo si ya hay uno programado
+  if (!pendingDraftTimers.has(draftId)) {
+    const intervalTimer = setTimeout(() => {
+      pendingDraftTimers.delete(draftId);
+      flushDraftToCloud(draftId, payload);
+    }, DRAFT_CLOUD_INTERVAL_MS);
+    pendingDraftTimers.set(draftId, intervalTimer);
+  }
 }
 
 function queueFirestoreWrite(solicitudId, payload, options = {}) {
@@ -272,6 +576,12 @@ function queueFirestoreWrite(solicitudId, payload, options = {}) {
 
   cancelDraftFirestoreWrite(solicitudId);
   cancelPocaFirestoreWrite(solicitudId);
+  clearDraftPendingSync(solicitudId, Infinity);
+
+  const shouldDeleteDraftInBatch = Boolean(options.deleteDraftInBatch || getPendingDraftCleanupSet().has(solicitudId));
+  if (shouldDeleteDraftInBatch) {
+    markPendingDraftCleanupOnSend(solicitudId);
+  }
 
   if (!auth?.currentUser) {
     markSolicitudPendingSync(solicitudId, Date.now());
@@ -304,13 +614,28 @@ function queueFirestoreWrite(solicitudId, payload, options = {}) {
       sig
     });
 
-    setDoc(doc(db, 'solicitudes', solicitudId), sanitized, { merge: true })
+    let writePromise;
+    if (shouldDeleteDraftInBatch) {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'solicitudes', solicitudId), sanitized, { merge: true });
+      batch.delete(doc(db, 'borradores_solicitudes', solicitudId));
+      writePromise = batch.commit();
+    } else {
+      writePromise = setDoc(doc(db, 'solicitudes', solicitudId), sanitized, { merge: true });
+    }
+
+    writePromise
       .then(() => {
         const current = inFlightWrites.get(solicitudId);
         if (current && current.ts === writeTs) {
           inFlightWrites.delete(solicitudId);
         }
         clearSolicitudPendingSync(solicitudId, writeTs);
+        if (shouldDeleteDraftInBatch) {
+          clearPendingDraftCleanupOnSend(solicitudId);
+          remoteBorradoresIds.delete(solicitudId);
+          lastSyncedDraftSigs.delete(solicitudId);
+        }
       })
       .catch((err) => {
         const current = inFlightWrites.get(solicitudId);
@@ -322,6 +647,7 @@ function queueFirestoreWrite(solicitudId, payload, options = {}) {
             inFlightWrites.delete(solicitudId);
           }
           clearSolicitudPendingSync(solicitudId, Infinity);
+          clearPendingDraftCleanupOnSend(solicitudId);
           console.error('[Firestore Queue] Error permanente descartado:', solicitudId, err.code);
         } else {
           const nextFailCount = (current?.failCount || 0) + 1;
@@ -554,6 +880,218 @@ function saveLocalSolicitudes(list) {
       console.warn('Error en callback de solicitudes:', e);
     }
   });
+}
+
+const activeDispatchDraftCallbacks = new Set();
+let globalDispatchDraftsUnsub = null;
+let cachedDispatchDraftsList = null;
+const userDraftSubscriptions = new Map(); // usernameKey -> { callbacks: Set, unsub: Function | null }
+
+function getLocalDrafts(explicitUsername = '') {
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return [];
+  syncDraftOwnerCacheScope(userKey);
+
+  const deletedDraftIds = getDeletedDraftsIds(userKey);
+  const deletedSolIds = getDeletedSolicitudesIds();
+  const pendingCleanupIds = getPendingDraftCleanupSet();
+  const isBlocked = (d) =>
+    !d ||
+    !d.id ||
+    deletedDraftIds.has(d.id) ||
+    deletedSolIds.has(d.id) ||
+    pendingCleanupIds.has(d.id) ||
+    !Array.isArray(d.items) ||
+    d.items.length === 0;
+
+  if (Array.isArray(cachedDraftsList)) {
+    return cachedDraftsList.filter(d => !isBlocked(d));
+  }
+
+  const scopedKey = `${DRAFTS_STORAGE_KEY_PREFIX}${userKey}`;
+  let list = [];
+  try {
+    const raw = localStorage.getItem(scopedKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    }
+  } catch (_) {}
+
+  // Migración única segura de claves viejas sin sufijo (<userKey>) y de borradores viejos en erp_control_solicitudes
+  if (!migratedDraftOwners.has(userKey)) {
+    migratedDraftOwners.add(userKey);
+    const existingIds = new Set(list.map(d => d.id));
+    let listChanged = false;
+    const migratedIds = new Set();
+
+    try {
+      const oldRaw = localStorage.getItem(LEGACY_DRAFTS_STORAGE_KEY);
+      if (oldRaw) {
+        const oldParsed = JSON.parse(oldRaw);
+        if (Array.isArray(oldParsed)) {
+          const remainingForOthers = [];
+          for (const item of oldParsed) {
+            if (!item || !item.id || !Array.isArray(item.items) || item.items.length === 0) continue;
+            const owner = getDraftOwnerKeyFromObj(item);
+            if (!owner || owner === userKey) {
+              if (!existingIds.has(item.id) && !isBlocked(item)) {
+                list.push(item);
+                existingIds.add(item.id);
+                listChanged = true;
+              }
+              migratedIds.add(item.id);
+            } else {
+              remainingForOthers.push(item);
+            }
+          }
+          if (remainingForOthers.length === 0) {
+            localStorage.removeItem(LEGACY_DRAFTS_STORAGE_KEY);
+          } else if (remainingForOthers.length !== oldParsed.length) {
+            localStorage.setItem(LEGACY_DRAFTS_STORAGE_KEY, JSON.stringify(remainingForOthers));
+          }
+        } else {
+          localStorage.removeItem(LEGACY_DRAFTS_STORAGE_KEY);
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const legacyPendingRaw = localStorage.getItem(LEGACY_PENDING_DRAFTS_SYNC_KEY);
+      if (legacyPendingRaw) {
+        const legacyPendingObj = JSON.parse(legacyPendingRaw);
+        if (legacyPendingObj && typeof legacyPendingObj === 'object') {
+          const pendingMap = loadPendingDraftSyncMap(userKey);
+          let pendingChanged = false;
+          const remainingPending = {};
+          Object.entries(legacyPendingObj).forEach(([id, ts]) => {
+            if (migratedIds.has(id) || existingIds.has(id)) {
+              if (!isBlocked({ id, items: [1] })) {
+                pendingMap.set(id, Math.max(pendingMap.get(id) || 0, Number(ts) || Date.now()));
+                pendingChanged = true;
+              }
+            } else {
+              remainingPending[id] = ts;
+            }
+          });
+          if (pendingChanged) {
+            savePendingDraftSyncMap(pendingMap, userKey);
+          }
+          if (Object.keys(remainingPending).length === 0) {
+            localStorage.removeItem(LEGACY_PENDING_DRAFTS_SYNC_KEY);
+          } else {
+            localStorage.setItem(LEGACY_PENDING_DRAFTS_SYNC_KEY, JSON.stringify(remainingPending));
+          }
+        }
+      }
+    } catch (_) {}
+
+    try {
+      if (!localStorage.getItem(LEGACY_DRAFTS_STORAGE_KEY)) {
+        localStorage.removeItem(LEGACY_DELETED_DRAFTS_KEY);
+      }
+    } catch (_) {}
+
+    try {
+      const legacyRaw = localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacyParsed = JSON.parse(legacyRaw);
+        if (Array.isArray(legacyParsed)) {
+          for (const item of legacyParsed) {
+            if (!item || item.estado !== 'borrador' || !Array.isArray(item.items) || item.items.length === 0) continue;
+            const owner = getDraftOwnerKeyFromObj(item);
+            if (owner === userKey && !existingIds.has(item.id) && !isBlocked(item)) {
+              list.push({
+                ...item,
+                legacyFromSolicitudes: true,
+                draftUpdatedAt: item.draftUpdatedAt || new Date(item.fecha || Date.now()).getTime()
+              });
+              existingIds.add(item.id);
+              listChanged = true;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    if (listChanged) {
+      try {
+        localStorage.setItem(scopedKey, JSON.stringify(list));
+      } catch (_) {}
+    }
+  }
+
+  const clean = list.filter(d => !isBlocked(d));
+  cachedDraftsList = clean;
+  return clean;
+}
+
+function notifyDraftListeners(list) {
+  const safeList = Array.isArray(list) ? list : getLocalDrafts();
+  window.dispatchEvent(new Event('erp_borradores_changed'));
+  if (!globalDispatchDraftsUnsub) {
+    activeDispatchDraftCallbacks.forEach(cb => {
+      try {
+        cb(safeList);
+      } catch (_) {}
+    });
+  } else if (Array.isArray(cachedDispatchDraftsList)) {
+    const localIds = new Set(safeList.map(d => d.id));
+    const mergedDispatch = [
+      ...safeList,
+      ...cachedDispatchDraftsList.filter(d => !localIds.has(d.id))
+    ];
+    activeDispatchDraftCallbacks.forEach(cb => {
+      try {
+        cb(mergedDispatch);
+      } catch (_) {}
+    });
+  }
+  userDraftSubscriptions.forEach((entry, userKey) => {
+    const filtered = safeList.filter(d =>
+      !isDirectDispatch(d) &&
+      (d.usuarioSolicitante || '').toLowerCase().trim() === userKey
+    );
+    entry.callbacks.forEach(cb => {
+      try {
+        cb(filtered);
+      } catch (_) {}
+    });
+  });
+}
+
+function saveLocalDrafts(list, explicitUsername = '') {
+  const userKey = getActiveDraftOwnerKey(explicitUsername);
+  if (!userKey) return;
+  syncDraftOwnerCacheScope(userKey);
+
+  const deletedDraftIds = getDeletedDraftsIds(userKey);
+  const deletedSolIds = getDeletedSolicitudesIds();
+  const pendingCleanupIds = getPendingDraftCleanupSet();
+  const cleanList = (list || []).filter(d => {
+    if (!d || !d.id || deletedDraftIds.has(d.id) || deletedSolIds.has(d.id) || pendingCleanupIds.has(d.id)) return false;
+    if (!Array.isArray(d.items) || d.items.length === 0) return false;
+    const owner = getDraftOwnerKeyFromObj(d);
+    return !owner || owner === userKey;
+  });
+  cachedDraftsList = cleanList;
+  try {
+    localStorage.setItem(`${DRAFTS_STORAGE_KEY_PREFIX}${userKey}`, JSON.stringify(cleanList));
+  } catch (_) {}
+  notifyDraftListeners(cleanList);
+}
+
+function removeLocalDraftById(draftId) {
+  if (!draftId) return;
+  const currentDrafts = getLocalDrafts();
+  if (currentDrafts.some(d => d.id === draftId)) {
+    saveLocalDrafts(currentDrafts.filter(d => d.id !== draftId));
+  }
+  // Limpiar también si existía como borrador heredado dentro de LOCAL_STORAGE_KEY
+  const currentSols = getLocalSolicitudes();
+  if (currentSols.some(s => s.id === draftId && s.estado === 'borrador')) {
+    saveLocalSolicitudes(currentSols.filter(s => !(s.id === draftId && s.estado === 'borrador')));
+  }
 }
 
 let sharedAudioCtx = null;
@@ -1508,10 +2046,9 @@ function getActiveUserForNotifications() {
   return cachedActiveUser || {};
 }
 
-const SOLICITUDES_RECENT_LIMIT = 200;
+const SOLICITUDES_RECENT_LIMIT = 80;
 const SOLICITUDES_REFRESH_LIMIT = 80;
 const ACTIVE_ESTADOS = [
-  'borrador',
   'enviada',
   'en_despacho',
   'completada',
@@ -1923,6 +2460,37 @@ export const transferService = {
     return cachedSolicitudesList || getLocalSolicitudes();
   },
 
+  getLocalDrafts() {
+    return getLocalDrafts();
+  },
+
+  flushPendingDraftsOnLogout() {
+    try {
+      const userKey = getActiveDraftOwnerKey();
+      if (!userKey) return;
+      const pendingDraftMap = loadPendingDraftSyncMap(userKey);
+      const localDraftsById = new Map(getLocalDrafts(userKey).map(d => [d.id, d]));
+
+      pendingDraftTimers.forEach((timerId, id) => {
+        clearTimeout(timerId);
+        pendingDraftTimers.delete(id);
+        const draftObj = localDraftsById.get(id);
+        if (draftObj) {
+          flushDraftToCloud(id, draftObj, { immediate: true, force: true });
+        }
+      });
+
+      pendingDraftMap.forEach((_, id) => {
+        const draftObj = localDraftsById.get(id);
+        if (draftObj) {
+          flushDraftToCloud(id, draftObj, { immediate: true, force: true });
+        } else {
+          clearDraftPendingSync(id, Infinity, userKey);
+        }
+      });
+    } catch (_) {}
+  },
+
   resetSolicitudesSubscription() {
     if (globalSolicitudesUnsub) {
       try {
@@ -1930,13 +2498,35 @@ export const transferService = {
       } catch (_) {}
       globalSolicitudesUnsub = null;
     }
+    if (globalDispatchDraftsUnsub) {
+      try {
+        globalDispatchDraftsUnsub();
+      } catch (_) {}
+      globalDispatchDraftsUnsub = null;
+    }
+    userDraftSubscriptions.forEach((entry) => {
+      if (entry.unsub) {
+        try {
+          entry.unsub();
+        } catch (_) {}
+      }
+    });
+    userDraftSubscriptions.clear();
+    activeDispatchDraftCallbacks.clear();
     activeSolicitudesCallbacks.clear();
     isInitialSolicitudesLoad = true;
     cachedSolicitudesList = null;
+    cachedDraftsList = null;
+    cachedDispatchDraftsList = null;
+    cachedPendingDraftSyncMap = null;
+    cachedDraftOwnerKey = '';
     cachedActiveUser = null;
     knownDocStates.clear();
     remoteHasPendingMap.clear();
     inFlightWrites.clear();
+    inFlightDraftWrites.clear();
+    lastSyncedDraftSigs.clear();
+    remoteBorradoresIds.clear();
     pendingDraftTimers.forEach((timerId) => clearTimeout(timerId));
     pendingDraftTimers.clear();
     pendingPocaTimers.forEach((timerId) => clearTimeout(timerId));
@@ -1950,17 +2540,28 @@ export const transferService = {
   async deleteEmptyDraft(solicitudId) {
     if (!solicitudId) return;
     cancelDraftFirestoreWrite(solicitudId);
-    markSolicitudAsDeleted(solicitudId);
-    inFlightWrites.delete(solicitudId);
-    clearSolicitudPendingSync(solicitudId, Infinity);
-    const current = getLocalSolicitudes();
-    const filtered = current.filter(s => s.id !== solicitudId);
-    cachedSolicitudesList = filtered;
-    saveLocalSolicitudes(filtered);
+    markDraftAsDeleted(solicitudId);
+    clearDraftPendingSync(solicitudId, Infinity);
+    inFlightDraftWrites.delete(solicitudId);
+    lastSyncedDraftSigs.delete(solicitudId);
+    remoteBorradoresIds.delete(solicitudId);
+
+    const existingSol = getLocalSolicitudes().find(s => s.id === solicitudId);
+    const hasActiveNonDraftOrder = Boolean(existingSol && existingSol.estado && existingSol.estado !== 'borrador');
+    removeLocalDraftById(solicitudId);
 
     if (isFirebaseConfigured) {
-      deleteDoc(doc(db, 'solicitudes', solicitudId))
-        .catch(err => console.warn('Error eliminando borrador vacío en Firebase (offline):', err));
+      deleteDoc(doc(db, 'borradores_solicitudes', solicitudId))
+        .catch(err => console.warn('Error eliminando borrador vacío en borradores_solicitudes:', err));
+
+      // Solo limpiar de solicitudes si era un borrador heredado (nunca tocar órdenes enviadas)
+      if (!hasActiveNonDraftOrder && existingSol?.estado === 'borrador') {
+        markSolicitudAsDeleted(solicitudId);
+        inFlightWrites.delete(solicitudId);
+        clearSolicitudPendingSync(solicitudId, Infinity);
+        deleteDoc(doc(db, 'solicitudes', solicitudId))
+          .catch(err => console.warn('Error eliminando borrador vacío heredado:', err));
+      }
     }
   },
 
@@ -1968,18 +2569,18 @@ export const transferService = {
     if (!ids || ids.length === 0) return;
     ids.forEach(id => {
       cancelDraftFirestoreWrite(id);
+      markDraftAsDeleted(id);
       markSolicitudAsDeleted(id);
+      clearDraftPendingSync(id, Infinity);
       inFlightWrites.delete(id);
+      inFlightDraftWrites.delete(id);
       clearSolicitudPendingSync(id, Infinity);
+      removeLocalDraftById(id);
     });
-    const current = getLocalSolicitudes();
-    const idSet = new Set(ids);
-    const filtered = current.filter(s => !idSet.has(s.id));
-    cachedSolicitudesList = filtered;
-    saveLocalSolicitudes(filtered);
 
     if (isFirebaseConfigured) {
       ids.forEach(id => {
+        deleteDoc(doc(db, 'borradores_solicitudes', id)).catch(() => {});
         deleteDoc(doc(db, 'solicitudes', id))
           .catch(e => console.warn('Error purgando borrador basura de Firebase (offline):', id, e));
       });
@@ -2051,11 +2652,261 @@ export const transferService = {
     };
   },
 
+  /**
+   * Suscripción acotada a `borradores_solicitudes` únicamente para los borradores del usuario actual
+   * mientras SolicitarModule está montado. Reconcilia por draftUpdatedAt sin pisar ediciones locales recientes.
+   */
+  subscribeUserDrafts(currentUser, onUpdate) {
+    const rawUsername = String(currentUser?.username || '').trim();
+    const userKey = rawUsername.toLowerCase();
+    if (!userKey || typeof onUpdate !== 'function') return () => {};
+
+    const filterForUser = (drafts) =>
+      (drafts || []).filter(
+        d => !isDirectDispatch(d) && (d.usuarioSolicitante || '').toLowerCase().trim() === userKey
+      );
+
+    try {
+      onUpdate(filterForUser(getLocalDrafts()));
+    } catch (_) {}
+
+    let entry = userDraftSubscriptions.get(userKey);
+    if (!entry) {
+      entry = { callbacks: new Set(), unsub: null };
+      userDraftSubscriptions.set(userKey, entry);
+    }
+    entry.callbacks.add(onUpdate);
+
+    if (!entry.unsub && isFirebaseConfigured && auth?.currentUser) {
+      const qUserDrafts = query(
+        collection(db, 'borradores_solicitudes'),
+        where('usuarioSolicitante', '==', rawUsername)
+      );
+      entry.unsub = onSnapshot(
+        qUserDrafts,
+        { includeMetadataChanges: true },
+        (snap) => {
+          const isFromCache = Boolean(snap.metadata?.fromCache);
+          const deletedDraftIds = getDeletedDraftsIds();
+          const deletedSolIds = getDeletedSolicitudesIds();
+          const pendingMap = loadPendingDraftSyncMap();
+          const localAll = getLocalDrafts();
+          const localById = new Map(localAll.map(d => [d.id, d]));
+          const sentOrdersMap = new Map(
+            getLocalSolicitudes()
+              .filter(s => s.estado && s.estado !== 'borrador')
+              .map(s => [s.id, s])
+          );
+
+          const remoteUserMap = new Map();
+          snap.docs.forEach(d => {
+            const data = { id: d.id, ...d.data(), estado: 'borrador' };
+            if (deletedDraftIds.has(d.id) || deletedSolIds.has(d.id) || sentOrdersMap.has(d.id)) {
+              if (!isFromCache && isFirebaseConfigured) {
+                deleteDoc(doc(db, 'borradores_solicitudes', d.id)).catch(() => {});
+              }
+              return;
+            }
+            if (!Array.isArray(data.items) || data.items.length === 0) {
+              return;
+            }
+            remoteBorradoresIds.add(d.id);
+            remoteUserMap.set(d.id, data);
+          });
+
+          const nextAll = [];
+          const processedIds = new Set();
+
+          // Mantener borradores de otros tipos/usuarios en local intactos
+          for (const loc of localAll) {
+            const locOwner = (loc.usuarioSolicitante || '').toLowerCase().trim();
+            if (isDirectDispatch(loc) || locOwner !== userKey) {
+              nextAll.push(loc);
+              processedIds.add(loc.id);
+              continue;
+            }
+            if (sentOrdersMap.has(loc.id)) {
+              processedIds.add(loc.id);
+              continue;
+            }
+            const rem = remoteUserMap.get(loc.id);
+            if (!rem) {
+              if (pendingMap.has(loc.id) || isFromCache || loc.legacyFromSolicitudes) {
+                nextAll.push(loc);
+                if (!isFromCache && pendingMap.has(loc.id) && !pendingDraftTimers.has(loc.id)) {
+                  flushDraftToCloud(loc.id, loc);
+                }
+              }
+              processedIds.add(loc.id);
+              continue;
+            }
+
+            const localTs = Number(loc.draftUpdatedAt || new Date(loc.fecha || 0).getTime() || 0);
+            const remoteTs = Number(rem.draftUpdatedAt || new Date(rem.fecha || 0).getTime() || 0);
+            if (pendingMap.has(loc.id) || localTs > remoteTs) {
+              nextAll.push(loc);
+              if (!isFromCache && !pendingDraftTimers.has(loc.id)) {
+                flushDraftToCloud(loc.id, loc);
+              }
+            } else {
+              lastSyncedDraftSigs.set(rem.id, computeDraftContentSignature(rem));
+              nextAll.push(rem);
+            }
+            processedIds.add(loc.id);
+          }
+
+          remoteUserMap.forEach((rem, id) => {
+            if (!processedIds.has(id)) {
+              lastSyncedDraftSigs.set(id, computeDraftContentSignature(rem));
+              nextAll.push(rem);
+            }
+          });
+
+          saveLocalDrafts(nextAll);
+        },
+        (err) => {
+          console.warn('Error en suscripción de borradores de usuario:', err);
+        }
+      );
+    }
+
+    return () => {
+      const currentEntry = userDraftSubscriptions.get(userKey);
+      if (!currentEntry) return;
+      currentEntry.callbacks.delete(onUpdate);
+      if (currentEntry.callbacks.size === 0) {
+        if (currentEntry.unsub) {
+          try {
+            currentEntry.unsub();
+          } catch (_) {}
+        }
+        userDraftSubscriptions.delete(userKey);
+      }
+    };
+  },
+
+  /**
+   * Suscripción acotada a `borradores_solicitudes` exclusivamente mientras DespacharModule
+   * o DespachoDirectoModal están montados (monitoreo en vivo sin cargar al resto del ERP).
+   */
+  subscribeDispatchDrafts(onUpdate) {
+    if (typeof onUpdate !== 'function') return () => {};
+
+    try {
+      onUpdate(getLocalDrafts());
+    } catch (_) {}
+
+    activeDispatchDraftCallbacks.add(onUpdate);
+
+    if (!globalDispatchDraftsUnsub && isFirebaseConfigured && auth?.currentUser) {
+      globalDispatchDraftsUnsub = onSnapshot(
+        collection(db, 'borradores_solicitudes'),
+        { includeMetadataChanges: true },
+        (snap) => {
+          const isFromCache = Boolean(snap.metadata?.fromCache);
+          const deletedDraftIds = getDeletedDraftsIds();
+          const deletedSolIds = getDeletedSolicitudesIds();
+          const pendingMap = loadPendingDraftSyncMap();
+          const localAll = getLocalDrafts();
+          const sentOrdersMap = new Map(
+            getLocalSolicitudes()
+              .filter(s => s.estado && s.estado !== 'borrador')
+              .map(s => [s.id, s])
+          );
+
+          const remoteMap = new Map();
+          snap.docs.forEach(d => {
+            const data = { id: d.id, ...d.data(), estado: 'borrador' };
+            if (deletedDraftIds.has(d.id) || deletedSolIds.has(d.id) || sentOrdersMap.has(d.id)) {
+              if (!isFromCache && isFirebaseConfigured) {
+                deleteDoc(doc(db, 'borradores_solicitudes', d.id)).catch(() => {});
+              }
+              return;
+            }
+            if (!Array.isArray(data.items) || data.items.length === 0) return;
+            remoteBorradoresIds.add(d.id);
+            remoteMap.set(d.id, data);
+          });
+
+          const nextOwnLocal = [];
+          const nextDispatchView = [];
+          const processedIds = new Set();
+          const currentUserKey = getActiveDraftOwnerKey();
+
+          for (const loc of localAll) {
+            if (sentOrdersMap.has(loc.id)) {
+              processedIds.add(loc.id);
+              continue;
+            }
+            const rem = remoteMap.get(loc.id);
+            if (!rem) {
+              if (pendingMap.has(loc.id) || isFromCache || loc.legacyFromSolicitudes) {
+                nextOwnLocal.push(loc);
+                nextDispatchView.push(loc);
+                if (!isFromCache && pendingMap.has(loc.id) && !pendingDraftTimers.has(loc.id)) {
+                  flushDraftToCloud(loc.id, loc);
+                }
+              }
+              processedIds.add(loc.id);
+              continue;
+            }
+            const localTs = Number(loc.draftUpdatedAt || new Date(loc.fecha || 0).getTime() || 0);
+            const remoteTs = Number(rem.draftUpdatedAt || new Date(rem.fecha || 0).getTime() || 0);
+            const chosen = (pendingMap.has(loc.id) || localTs > remoteTs) ? loc : rem;
+            nextOwnLocal.push(chosen);
+            nextDispatchView.push(chosen);
+            processedIds.add(loc.id);
+          }
+
+          remoteMap.forEach((rem, id) => {
+            if (!processedIds.has(id)) {
+              nextDispatchView.push(rem);
+              if (currentUserKey && getDraftOwnerKeyFromObj(rem) === currentUserKey) {
+                nextOwnLocal.push(rem);
+              }
+            }
+          });
+
+          cachedDispatchDraftsList = nextDispatchView;
+          saveLocalDrafts(nextOwnLocal);
+          activeDispatchDraftCallbacks.forEach(cb => {
+            try {
+              cb(nextDispatchView);
+            } catch (_) {}
+          });
+        },
+        (err) => {
+          console.warn('Error en monitoreo en vivo de borradores:', err);
+        }
+      );
+    }
+
+    return () => {
+      activeDispatchDraftCallbacks.delete(onUpdate);
+      if (activeDispatchDraftCallbacks.size === 0 && globalDispatchDraftsUnsub) {
+        try {
+          globalDispatchDraftsUnsub();
+        } catch (_) {}
+        globalDispatchDraftsUnsub = null;
+      }
+    };
+  },
+
   async getActiveDraft(username) {
     if (!username) return null;
     const targetUser = String(username).toLowerCase().trim();
-    const list = getLocalSolicitudes();
-    return list.find(s =>
+    const drafts = getLocalDrafts();
+    const fromDrafts = drafts.find(s =>
+      s.estado === 'borrador' &&
+      !isDirectDispatch(s) &&
+      !(typeof s.observaciones === 'string' && s.observaciones.startsWith('Pedido despachado sin haber sido solicitado')) &&
+      (s.usuarioSolicitante || '').toLowerCase().trim() === targetUser &&
+      s.items && s.items.length > 0
+    );
+    if (fromDrafts) return fromDrafts;
+
+    const legacyList = getLocalSolicitudes();
+    return legacyList.find(s =>
       s.estado === 'borrador' &&
       !isDirectDispatch(s) &&
       !(typeof s.observaciones === 'string' && s.observaciones.startsWith('Pedido despachado sin haber sido solicitado')) &&
@@ -2064,16 +2915,16 @@ export const transferService = {
     ) || null;
   },
 
-  async saveDraft(solicitud) {
+  async saveDraft(solicitud, options = {}) {
     if (!solicitud || isDirectDispatch(solicitud)) {
       return null;
     }
 
-    const existingLocal = solicitud?.id
-      ? getLocalSolicitudes().find(s => s.id === solicitud.id)
+    const existingSent = solicitud?.id
+      ? getLocalSolicitudes().find(s => s.id === solicitud.id && s.estado && s.estado !== 'borrador')
       : null;
-    if (existingLocal && existingLocal.estado && existingLocal.estado !== 'borrador') {
-      return existingLocal;
+    if (existingSent) {
+      return existingSent;
     }
 
     if (!solicitud.items || solicitud.items.length === 0) {
@@ -2085,8 +2936,10 @@ export const transferService = {
 
     if (solicitud.id) {
       unmarkSolicitudAsDeleted(solicitud.id);
+      unmarkDraftAsDeleted(solicitud.id);
     }
 
+    const nowMs = Date.now();
     const docData = {
       id: solicitud.id,
       folio: solicitud.folio || '',
@@ -2099,6 +2952,7 @@ export const transferService = {
       areaDestino: solicitud.areaDestino || '',
       areaDestinoId: solicitud.areaDestinoId || '',
       usuarioSolicitante: solicitud.usuarioSolicitante || '',
+      solicitanteNombre: solicitud.solicitanteNombre || '',
       usuarioDestino: solicitud.usuarioDestino || '',
       observaciones: solicitud.observaciones || '',
       motivo: solicitud.motivo || solicitud.observaciones || '',
@@ -2117,26 +2971,27 @@ export const transferService = {
       recibido: false,
       enTransito: false,
       estadoRecepcion: 'pendiente',
-      fecha: solicitud.fecha || new Date().toISOString(),
+      fecha: solicitud.fecha || new Date(nowMs).toISOString(),
+      draftUpdatedAt: nowMs,
       items: solicitud.items || []
     };
 
-    const list = getLocalSolicitudes();
-    const idx = list.findIndex(s => s.id === docData.id);
+    const drafts = getLocalDrafts();
+    const idx = drafts.findIndex(s => s.id === docData.id);
     let updated;
     if (idx >= 0) {
-      updated = [...list];
+      updated = [...drafts];
       updated[idx] = docData;
     } else {
-      updated = [docData, ...list];
+      updated = [docData, ...drafts];
     }
-    saveLocalSolicitudes(updated);
+    saveLocalDrafts(updated);
 
     if (Array.isArray(docData.items) && docData.items.length > 0) {
       catalogService.saveBatchToCleanCatalog(docData.items).catch(() => {});
     }
 
-    scheduleDraftFirestoreWrite(docData.id, docData);
+    scheduleDraftFirestoreWrite(docData.id, docData, { immediate: Boolean(options?.immediate) });
 
     return docData;
   },
@@ -2147,7 +3002,14 @@ export const transferService = {
     const solicitudId = solicitud.id || ('sol-' + Date.now());
     const now = new Date().toISOString();
 
+    const ownerKey = getDraftOwnerKeyFromObj(solicitud);
     cancelDraftFirestoreWrite(solicitudId);
+    markDraftAsDeleted(solicitudId, ownerKey);
+    clearDraftPendingSync(solicitudId, Infinity, ownerKey);
+    inFlightDraftWrites.delete(solicitudId);
+    lastSyncedDraftSigs.delete(solicitudId);
+    remoteBorradoresIds.delete(solicitudId);
+    removeLocalDraftById(solicitudId);
 
     if (solicitudId) {
       unmarkSolicitudAsDeleted(solicitudId);
@@ -2244,16 +3106,24 @@ export const transferService = {
 
     playOrderSuccessSound();
 
-    queueFirestoreWrite(solicitudId, docData);
+    queueFirestoreWrite(solicitudId, docData, { deleteDraftInBatch: true });
 
     return docData;
   },
 
   async submitSolicitud(solicitudId) {
     if (!solicitudId) return false;
-    cancelDraftFirestoreWrite(solicitudId);
     const list = getLocalSolicitudes();
-    const existing = list.find(s => s.id === solicitudId);
+    const draftExisting = getLocalDrafts().find(d => d.id === solicitudId);
+    const existing = list.find(s => s.id === solicitudId) || draftExisting;
+    const ownerKey = getDraftOwnerKeyFromObj(existing);
+
+    cancelDraftFirestoreWrite(solicitudId);
+    markDraftAsDeleted(solicitudId, ownerKey);
+    clearDraftPendingSync(solicitudId, Infinity, ownerKey);
+    inFlightDraftWrites.delete(solicitudId);
+    lastSyncedDraftSigs.delete(solicitudId);
+    remoteBorradoresIds.delete(solicitudId);
     const nowIso = new Date().toISOString();
     const isDirect = isDirectDispatch(existing);
     const normalizedItems = Array.isArray(existing?.items)
@@ -2295,12 +3165,17 @@ export const transferService = {
     };
     const fullPayload = existing ? { ...existing, ...updateData } : { id: solicitudId, ...updateData };
 
-    const updatedList = list.map(s => s.id === solicitudId ? { ...s, ...updateData } : s);
+    removeLocalDraftById(solicitudId);
+    unmarkSolicitudAsDeleted(solicitudId);
+
+    const updatedList = list.some(s => s.id === solicitudId)
+      ? list.map(s => s.id === solicitudId ? { ...s, ...updateData } : s)
+      : [fullPayload, ...list];
     saveLocalSolicitudes(updatedList);
 
     playOrderSuccessSound();
 
-    queueFirestoreWrite(solicitudId, fullPayload);
+    queueFirestoreWrite(solicitudId, fullPayload, { deleteDraftInBatch: true });
     return true;
   },
 
@@ -2550,12 +3425,22 @@ export const transferService = {
   },
 
   async createDirectDispatch(dispatchData) {
+    const dispatchId = dispatchData.id || ('disp-' + Date.now());
+    const ownerKey = getDraftOwnerKeyFromObj(dispatchData);
+    cancelDraftFirestoreWrite(dispatchId);
+    markDraftAsDeleted(dispatchId, ownerKey);
+    clearDraftPendingSync(dispatchId, Infinity, ownerKey);
+    inFlightDraftWrites.delete(dispatchId);
+    lastSyncedDraftSigs.delete(dispatchId);
+    remoteBorradoresIds.delete(dispatchId);
+    removeLocalDraftById(dispatchId);
+
     if (dispatchData.id) {
       unmarkSolicitudAsDeleted(dispatchData.id);
     }
     const nowIso = new Date().toISOString();
     const docData = {
-      id: dispatchData.id || ('disp-' + Date.now()),
+      id: dispatchId,
       folio: dispatchData.folio || '',
       sucursalOrigen: dispatchData.sucursalOrigen || '',
       sucursalOrigenId: dispatchData.sucursalOrigenId || '',
@@ -2641,17 +3526,17 @@ export const transferService = {
       catalogService.saveBatchToCleanCatalog(docData.items).catch(() => {});
     }
 
-    queueFirestoreWrite(docData.id, docData);
+    queueFirestoreWrite(docData.id, docData, { deleteDraftInBatch: Boolean(dispatchData.id) });
 
     return docData;
   },
 
-  async saveDirectDispatchDraft(draft) {
-    const existingLocal = draft?.id
-      ? getLocalSolicitudes().find(s => s.id === draft.id)
+  async saveDirectDispatchDraft(draft, options = {}) {
+    const existingSent = draft?.id
+      ? getLocalSolicitudes().find(s => s.id === draft.id && s.estado && s.estado !== 'borrador')
       : null;
-    if (existingLocal && existingLocal.estado && existingLocal.estado !== 'borrador') {
-      return existingLocal;
+    if (existingSent) {
+      return existingSent;
     }
 
     if (!draft || !draft.items || draft.items.length === 0) {
@@ -2663,10 +3548,12 @@ export const transferService = {
 
     if (draft.id) {
       unmarkSolicitudAsDeleted(draft.id);
+      unmarkDraftAsDeleted(draft.id);
     }
 
+    const nowMs = Date.now();
     const docData = {
-      id: draft.id || ('disp-draft-' + Date.now()),
+      id: draft.id || ('disp-draft-' + nowMs),
       folio: draft.folio || '',
       sucursalOrigen: draft.sucursalOrigen || '',
       sucursalOrigenId: draft.sucursalOrigenId || '',
@@ -2699,7 +3586,8 @@ export const transferService = {
       observaciones: draft.observaciones || 'Pedido despachado sin haber sido solicitado',
       observacionesDespacho: String(draft.observacionesDespacho || draft.motivo || draft.notas || '').trim(),
       notas: draft.notas || '',
-      fecha: draft.fecha || new Date().toISOString(),
+      fecha: draft.fecha || new Date(nowMs).toISOString(),
+      draftUpdatedAt: nowMs,
       items: (draft.items || []).map(item => ({
         codigo: item.codigo,
         descripcion: item.descripcion,
@@ -2716,18 +3604,18 @@ export const transferService = {
       catalogService.saveBatchToCleanCatalog(docData.items).catch(() => {});
     }
 
-    const list = getLocalSolicitudes();
-    const idx = list.findIndex(s => s.id === docData.id);
+    const drafts = getLocalDrafts();
+    const idx = drafts.findIndex(s => s.id === docData.id);
     let updated;
     if (idx >= 0) {
-      updated = [...list];
+      updated = [...drafts];
       updated[idx] = docData;
     } else {
-      updated = [docData, ...list];
+      updated = [docData, ...drafts];
     }
-    saveLocalSolicitudes(updated);
+    saveLocalDrafts(updated);
 
-    scheduleDraftFirestoreWrite(docData.id, docData);
+    scheduleDraftFirestoreWrite(docData.id, docData, { immediate: Boolean(options?.immediate) });
 
     return docData;
   },
@@ -3172,31 +4060,55 @@ export const transferService = {
   async deleteDraft(solicitudId, currentUser) {
     if (!solicitudId) throw new Error('ID de solicitud requerido.');
 
-    let solicitud = null;
-    const list = getLocalSolicitudes();
-    solicitud = list.find(s => s.id === solicitudId);
+    const localDraft = getLocalDrafts().find(d => d.id === solicitudId);
+    const localSol = getLocalSolicitudes().find(s => s.id === solicitudId);
+    if (localSol && localSol.estado && localSol.estado !== 'borrador') {
+      throw new Error('Está estrictamente prohibido eliminar transferencias que no sean borradores.');
+    }
 
-    if (!solicitud && isFirebaseConfigured && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    let targetObj = localDraft || localSol || null;
+    let shouldDeleteLegacyFromSolicitudes = Boolean(localSol && localSol.estado === 'borrador');
+
+    if (isFirebaseConfigured && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       let timeoutId = null;
       try {
         const timeoutPromise = new Promise((_, reject) => {
           timeoutId = setTimeout(() => reject(new Error('FIREBASE_GET_TIMEOUT')), 1500);
         });
-        const snap = await Promise.race([getDoc(doc(db, 'solicitudes', solicitudId)), timeoutPromise]);
-        if (snap && snap.exists()) {
-          solicitud = snap.data();
+        const [draftSnap, solSnap] = await Promise.race([
+          Promise.all([
+            getDoc(doc(db, 'borradores_solicitudes', solicitudId)),
+            getDoc(doc(db, 'solicitudes', solicitudId))
+          ]),
+          timeoutPromise
+        ]);
+        if (solSnap && solSnap.exists()) {
+          const solData = solSnap.data();
+          if (solData?.estado && solData.estado !== 'borrador') {
+            throw new Error('Está estrictamente prohibido eliminar transferencias que no sean borradores.');
+          }
+          if (solData?.estado === 'borrador') {
+            shouldDeleteLegacyFromSolicitudes = true;
+            if (!targetObj) targetObj = solData;
+          }
+        }
+        if (!targetObj && draftSnap && draftSnap.exists()) {
+          targetObj = draftSnap.data();
         }
       } catch (e) {
+        if (e?.message?.includes('estrictamente prohibido')) {
+          throw e;
+        }
         if (e?.message !== 'FIREBASE_GET_TIMEOUT') {
-          console.warn('Error leyendo solicitud para eliminación:', e);
+          console.warn('Error leyendo borrador para eliminación:', e);
         }
       } finally {
         if (timeoutId) clearTimeout(timeoutId);
       }
     }
 
-    if (solicitud) {
-      if (solicitud.estado && solicitud.estado !== 'borrador') {
+    if (targetObj) {
+      if (targetObj.estado && targetObj.estado !== 'borrador') {
         throw new Error('Está estrictamente prohibido eliminar transferencias que no sean borradores.');
       }
 
@@ -3207,9 +4119,9 @@ export const transferService = {
         currentUserName === 'administrador' ||
         currentRoles.some(r => adminRoles.includes(r));
       const solOwner = (
-        isDirectDispatch(solicitud)
-          ? (solicitud.usuarioDespacho || solicitud.usuarioSolicitante || '')
-          : (solicitud.usuarioSolicitante || '')
+        isDirectDispatch(targetObj)
+          ? (targetObj.usuarioDespacho || targetObj.usuarioSolicitante || '')
+          : (targetObj.usuarioSolicitante || '')
       ).toLowerCase().trim();
       const isOwner = solOwner === currentUserName;
 
@@ -3219,18 +4131,25 @@ export const transferService = {
     }
 
     cancelDraftFirestoreWrite(solicitudId);
-    markSolicitudAsDeleted(solicitudId);
-    inFlightWrites.delete(solicitudId);
-    clearSolicitudPendingSync(solicitudId, Infinity);
-
-    const currentList = getLocalSolicitudes();
-    const updatedList = currentList.filter(s => s.id !== solicitudId);
-    cachedSolicitudesList = updatedList;
-    saveLocalSolicitudes(updatedList);
+    markDraftAsDeleted(solicitudId);
+    clearDraftPendingSync(solicitudId, Infinity);
+    inFlightDraftWrites.delete(solicitudId);
+    lastSyncedDraftSigs.delete(solicitudId);
+    remoteBorradoresIds.delete(solicitudId);
+    removeLocalDraftById(solicitudId);
 
     if (isFirebaseConfigured) {
-      deleteDoc(doc(db, 'solicitudes', solicitudId))
-        .catch(err => console.warn('Error eliminando borrador en Firebase (offline):', err));
+      deleteDoc(doc(db, 'borradores_solicitudes', solicitudId))
+        .catch(err => console.warn('Error eliminando borrador en borradores_solicitudes (offline):', err));
+
+      // Solo borrar en solicitudes si se confirmó que existe ahí como borrador heredado
+      if (shouldDeleteLegacyFromSolicitudes) {
+        markSolicitudAsDeleted(solicitudId);
+        inFlightWrites.delete(solicitudId);
+        clearSolicitudPendingSync(solicitudId, Infinity);
+        deleteDoc(doc(db, 'solicitudes', solicitudId))
+          .catch(err => console.warn('Error eliminando borrador heredado en solicitudes (offline):', err));
+      }
     }
 
     return true;
@@ -3446,6 +4365,33 @@ export const transferService = {
           queueFirestoreWrite(id, order, { force });
         }
       });
+
+      // Sincronizar también borradores locales pendientes del usuario actual hacia borradores_solicitudes
+      const pendingDraftMap = loadPendingDraftSyncMap();
+      if (pendingDraftMap.size > 0) {
+        const deletedDraftIds = getDeletedDraftsIds();
+        const pendingCleanupIds = getPendingDraftCleanupSet();
+        const localDraftsById = new Map(getLocalDrafts().map(d => [d.id, d]));
+        pendingDraftMap.forEach((_, id) => {
+          if (pendingDraftTimers.has(id) && !force) return;
+          if (deletedDraftIds.has(id) || pendingCleanupIds.has(id) || deletedIds.has(id)) {
+            clearDraftPendingSync(id, Infinity);
+            return;
+          }
+          const existingSent = localById.get(id);
+          if (existingSent && existingSent.estado && existingSent.estado !== 'borrador') {
+            clearDraftPendingSync(id, Infinity);
+            return;
+          }
+          const draftObj = localDraftsById.get(id);
+          if (!draftObj) {
+            clearDraftPendingSync(id, Infinity);
+            return;
+          }
+          if (force) cancelDraftFirestoreWrite(id);
+          flushDraftToCloud(id, draftObj, { force });
+        });
+      }
 
       ensurePendingSyncRetryLoop();
     } catch (err) {

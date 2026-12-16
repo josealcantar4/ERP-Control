@@ -117,10 +117,6 @@ export default function App() {
     setNotificationDetailTransfer(solicitud);
   }, []);
 
-  const notificationsList = React.useMemo(() => {
-    return [...transferNotifications, ...materialNotifications];
-  }, [transferNotifications, materialNotifications]);
-
   const hasMaterialAccess = Boolean(
     currentUser && (
       currentUser.username?.toLowerCase() === 'administrador' ||
@@ -129,62 +125,66 @@ export default function App() {
     )
   );
 
+  const hasTransferRole = transferService.hasTransferAccess(currentUser);
+  const [hasPendingOfflineTransfers, setHasPendingOfflineTransfers] = useState(() =>
+    transferService.hasPendingOfflineTransfers(currentUser)
+  );
+
   useEffect(() => {
-    if (!currentUsername) {
-      setMaterialNotifications([]);
+    const syncPendingFlag = () => {
+      setHasPendingOfflineTransfers(transferService.hasPendingOfflineTransfers(currentUserRef.current));
+    };
+    window.addEventListener('erp_pending_sync_changed', syncPendingFlag);
+    return () => window.removeEventListener('erp_pending_sync_changed', syncPendingFlag);
+  }, []);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setHasPendingOfflineTransfers(transferService.hasPendingOfflineTransfers(currentUserRef.current));
+    }, 0);
+    return () => clearTimeout(t);
+  }, [currentUsername]);
+
+  const shouldSubscribeTransfers = Boolean(currentUsername && (hasTransferRole || hasPendingOfflineTransfers));
+
+  const notificationsList = React.useMemo(() => {
+    if (!currentUser) return [];
+    const activeTransfers = shouldSubscribeTransfers ? transferNotifications : [];
+    const activeMaterials = hasMaterialAccess ? materialNotifications : [];
+    return [...activeTransfers, ...activeMaterials];
+  }, [currentUser, shouldSubscribeTransfers, hasMaterialAccess, transferNotifications, materialNotifications]);
+
+  useEffect(() => {
+    if (!shouldSubscribeTransfers) {
+      transferService.resetSolicitudesSubscription();
       return;
     }
-    if (!hasMaterialAccess) {
-      setMaterialNotifications([]);
-      return;
-    }
-    const unsubMaterial = materialService.subscribeMateriales((items) => {
+
+    const unsubSolicitudes = transferService.subscribeSolicitudes((solicitudes) => {
       const active = currentUserRef.current;
       if (!active) return;
-      const notifs = materialService.calculateNotifications(items, active);
-      setMaterialNotifications(notifs);
-    });
+      const notifs = transferService.calculateTransferNotifications(solicitudes, active);
+      setTransferNotifications(notifs);
+    }, currentUserRef.current);
+
     return () => {
-      if (unsubMaterial) unsubMaterial();
+      if (unsubSolicitudes) unsubSolicitudes();
     };
-  }, [currentUsername, hasMaterialAccess]);
-
-  useEffect(() => {
-    if (currentUsername) {
-      const unsubSolicitudes = transferService.subscribeSolicitudes((solicitudes) => {
-        const active = currentUserRef.current;
-        if (!active) return;
-        const notifs = transferService.calculateTransferNotifications(solicitudes, active);
-        setTransferNotifications(notifs);
-      }, currentUserRef.current);
-
-      const unsubClean = catalogService.subscribeCleanCatalog();
-      const unsubRelated = catalogService.subscribeRelatedCodes();
-
-      return () => {
-        if (unsubSolicitudes) unsubSolicitudes();
-        if (unsubClean) unsubClean();
-        if (unsubRelated) unsubRelated();
-      };
-    } else {
-      transferService.resetSolicitudesSubscription();
-      setTransferNotifications([]);
-    }
-  }, [currentUsername]);
+  }, [currentUsername, shouldSubscribeTransfers]);
 
   useEffect(() => {
     if (!currentUser) return;
-    setTransferNotifications(
-      transferService.calculateTransferNotifications(transferService.getLocalSolicitudes(), currentUser)
-    );
+    if (shouldSubscribeTransfers) {
+      setTransferNotifications(
+        transferService.calculateTransferNotifications(transferService.getLocalSolicitudes(), currentUser)
+      );
+    }
     if (hasMaterialAccess) {
       setMaterialNotifications(
         materialService.calculateNotifications(materialService.getLocalMateriales(), currentUser)
       );
-    } else {
-      setMaterialNotifications([]);
     }
-  }, [currentUser, hasMaterialAccess]);
+  }, [currentUser, hasMaterialAccess, shouldSubscribeTransfers]);
 
   useEffect(() => {
     const handleDismissed = (e) => {
@@ -195,18 +195,43 @@ export default function App() {
       }
     };
     const handleUpdated = () => {
-      if (currentUser) {
+      const active = currentUserRef.current;
+      if (!active) return;
+      if (transferService.hasTransferAccess(active) || transferService.hasPendingOfflineTransfers(active)) {
         const latestSolicitudes = transferService.getLocalSolicitudes();
-        setTransferNotifications(transferService.calculateTransferNotifications(latestSolicitudes, currentUser));
+        setTransferNotifications(transferService.calculateTransferNotifications(latestSolicitudes, active));
+      }
+      const isMat = Boolean(
+        active.username?.toLowerCase() === 'administrador' ||
+        active.roles?.includes('admin') ||
+        active.roles?.includes('material')
+      );
+      if (isMat) {
         const latestMaterial = materialService.getLocalMateriales();
-        setMaterialNotifications(materialService.calculateNotifications(latestMaterial, currentUser));
+        setMaterialNotifications(materialService.calculateNotifications(latestMaterial, active));
+      }
+    };
+    const handleMaterialChanged = () => {
+      const active = currentUserRef.current;
+      if (!active) return;
+      const isMat = Boolean(
+        active.username?.toLowerCase() === 'administrador' ||
+        active.roles?.includes('admin') ||
+        active.roles?.includes('material')
+      );
+      if (isMat) {
+        setMaterialNotifications(
+          materialService.calculateNotifications(materialService.getLocalMateriales(), active)
+        );
       }
     };
     window.addEventListener('erp_notifications_dismissed', handleDismissed);
     window.addEventListener('erp_notifications_updated', handleUpdated);
+    window.addEventListener('erp_material_changed', handleMaterialChanged);
     return () => {
       window.removeEventListener('erp_notifications_dismissed', handleDismissed);
       window.removeEventListener('erp_notifications_updated', handleUpdated);
+      window.removeEventListener('erp_material_changed', handleMaterialChanged);
     };
   }, [currentUser]);
 
@@ -367,10 +392,13 @@ export default function App() {
           organizationService.refreshSedesAndAreas()
         ]);
       } else if (screen === 'dashboard') {
-        await Promise.all([
-          transferService.refreshSolicitudes(),
-          userService.getMatrizDestinatarios()
-        ]);
+        const active = currentUserRef.current;
+        if (transferService.hasTransferAccess(active) || transferService.hasPendingOfflineTransfers(active)) {
+          await Promise.all([
+            transferService.refreshSolicitudes(),
+            userService.getMatrizDestinatarios()
+          ]);
+        }
       }
     } catch (err) {
       console.warn('Error durante verificación de nueva información:', err);

@@ -18,17 +18,35 @@ export const DashboardScreen = React.memo(function DashboardScreen({ currentUser
   const hasActivos = currentUser?.roles?.includes('activos') || isRootAdmin;
   const hasInventarioFisico = currentUser?.roles?.includes('inventario_fisico') || isAdminRole;
   const hasCatalog = currentUser?.roles?.includes('catalogo') || isAdminRole;
+  const hasTransferRole = transferService.hasTransferAccess(currentUser);
+  const [hasPendingTransfers, setHasPendingTransfers] = useState(() =>
+    transferService.hasPendingOfflineTransfers(currentUser)
+  );
 
   useEffect(() => {
-    const unsub = transferService.subscribeSolicitudes((list) => {
-      setSolicitudes(list);
-    });
+    const syncPending = () => {
+      setHasPendingTransfers(transferService.hasPendingOfflineTransfers(currentUser));
+    };
+    syncPending();
+    window.addEventListener('erp_pending_sync_changed', syncPending);
+    return () => window.removeEventListener('erp_pending_sync_changed', syncPending);
+  }, [currentUser]);
+
+  const shouldSubscribeTransfers = Boolean(hasTransferRole || hasPendingTransfers);
+
+  useEffect(() => {
+    let unsub = null;
+    if (shouldSubscribeTransfers) {
+      unsub = transferService.subscribeSolicitudes((list) => {
+        setSolicitudes(list);
+      });
+    }
 
     const handleMaterialChanged = () => {
       setMateriales(materialService.getLocalMateriales());
     };
     const handleNotifUpdate = () => {
-      setSolicitudes(transferService.getLocalSolicitudes() || []);
+      setSolicitudes(shouldSubscribeTransfers ? (transferService.getLocalSolicitudes() || []) : []);
     };
 
     window.addEventListener('erp_material_changed', handleMaterialChanged);
@@ -39,16 +57,17 @@ export const DashboardScreen = React.memo(function DashboardScreen({ currentUser
       window.removeEventListener('erp_material_changed', handleMaterialChanged);
       window.removeEventListener('erp_notifications_updated', handleNotifUpdate);
     };
-  }, []);
+  }, [shouldSubscribeTransfers]);
 
+  const visibleSolicitudes = shouldSubscribeTransfers ? solicitudes : [];
   const pendingMaterialAlerts = hasMaterial
     ? materialService.calculateNotifications(materiales, currentUser).length
     : 0;
-  const entrantesCount = solicitudes.filter(s => canUserReceive(s, currentUser)).length;
-  const pendientesDespachoCount = solicitudes.filter(
+  const entrantesCount = visibleSolicitudes.filter(s => canUserReceive(s, currentUser)).length;
+  const pendientesDespachoCount = visibleSolicitudes.filter(
     s => (s.estado === 'enviada' || s.estado === 'en_despacho') && canUserDispatch(s, currentUser)
   ).length;
-  const faltantesPendientesCount = solicitudes.filter(
+  const faltantesPendientesCount = visibleSolicitudes.filter(
     s =>
       canUserDispatch(s, currentUser) &&
       (s.estado === 'recibida_incompleta' || (s.reporteFaltantes && s.reporteFaltantes.length > 0)) &&
@@ -238,10 +257,10 @@ export const DashboardScreen = React.memo(function DashboardScreen({ currentUser
 
             <div className="mt-4">
               <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white tracking-tight group-hover:text-rose-600 dark:group-hover:text-rose-400 transition-colors">
-                Inventario Físico
+                Inventario de Productos
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                Conteo físico de productos por bloques en equipo, conciliación contra POS y reportes.
+                Conteo de productos por bloques en equipo, conciliación contra POS y reportes.
               </p>
             </div>
           </div>

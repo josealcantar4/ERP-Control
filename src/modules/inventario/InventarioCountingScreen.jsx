@@ -5,6 +5,7 @@
  */
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ScanBarcode,
   Save,
@@ -15,6 +16,7 @@ import {
   Trash2,
   X,
   Plus,
+  Minus,
   Loader2
 } from 'lucide-react';
 import {
@@ -26,11 +28,12 @@ import {
 } from '../../shared';
 import { catalogService, normalizeBarcode } from '../catalogo/catalogService';
 import { inventarioStorage } from './inventarioStorage';
-import { inventarioService } from './inventarioService';
+import { inventarioService, resolveCountMode } from './inventarioService';
 import { formatExistencia } from './posExcelParser';
 
 const AUTO_BACKUP_MS = 60 * 60 * 1000; // 60 minutos exactos
 const QUICK_TAGS = ['Caducado', 'Dañado', 'Maltratado'];
+const DIFF_QUICK_TAGS = ['Caducado', 'Dañado', 'Maltratado', 'Ausente'];
 
 function buildInitialQuickState() {
   return {
@@ -57,7 +60,9 @@ export function InventarioCountingScreen({
 }) {
   const codigoSesion = sessionDoc?.codigoSesion || '';
   const bloqueId = bloque?.id || '';
-  const isBlind = Boolean(sessionDoc?.modoConteoCiego);
+  const countMode = resolveCountMode(sessionDoc);
+  const isBlind = countMode !== 'abierto';
+  const isTotallyBlind = countMode === 'totalmente_ciego';
 
   const [countsMap, setCountsMap] = useState(new Map());
   const [isLoaded, setIsLoaded] = useState(false);
@@ -162,13 +167,23 @@ export function InventarioCountingScreen({
     });
   }, [countsMap, listFilter, hydratedCatalog]);
 
-  const markLocalDirty = async () => {
+  const markLocalDirty = async (scannedAt = '') => {
     setDirty(true);
     const meta = (await inventarioStorage.getSessionMeta(codigoSesion)) || { codigoSesion };
+    const existingFirst = meta.firstScanAtByBloque?.[bloqueId] || bloque?.primerEscaneoEn || '';
+    const nextFirstMap = scannedAt && !existingFirst
+      ? { ...(meta.firstScanAtByBloque || {}), [bloqueId]: scannedAt }
+      : (meta.firstScanAtByBloque || {});
+    const nextLastMap = scannedAt
+      ? { ...(meta.lastScanAtByBloque || {}), [bloqueId]: scannedAt }
+      : (meta.lastScanAtByBloque || {});
+
     await inventarioStorage.saveSessionMeta({
       ...meta,
       activeBloqueId: bloqueId,
-      dirtyBloques: { ...(meta.dirtyBloques || {}), [bloqueId]: true }
+      dirtyBloques: { ...(meta.dirtyBloques || {}), [bloqueId]: true },
+      firstScanAtByBloque: nextFirstMap,
+      lastScanAtByBloque: nextLastMap
     });
   };
 
@@ -204,6 +219,7 @@ export function InventarioCountingScreen({
     etiqueta
   }) => {
     const fueraDeBloque = product.bloqueId !== bloqueId;
+    const nowIso = new Date().toISOString();
     const entry = {
       codigoSesion,
       bloqueId,
@@ -216,11 +232,11 @@ export function InventarioCountingScreen({
       sobranteCero: product.existenciaPos <= 0,
       nota: String(nota || '').trim(),
       etiqueta: String(etiqueta || '').trim(),
-      updatedAt: new Date().toISOString()
+      updatedAt: nowIso
     };
 
     await inventarioStorage.saveCountEntry(entry);
-    await markLocalDirty();
+    await markLocalDirty(nowIso);
     setCountsMap(prev => {
       const next = new Map(prev);
       next.set(entry.ean, entry);
@@ -237,7 +253,7 @@ export function InventarioCountingScreen({
         type: 'alert',
         variant: 'danger',
         title: 'Producto no encontrado',
-        message: `El código "${rawCode}" no aparece en el Excel POS de esta sesión ni en los códigos relacionados.`,
+        message: `Código: ${rawCode}`,
         confirmText: 'Entendido',
         onConfirm: closeDialog
       });
@@ -317,6 +333,20 @@ export function InventarioCountingScreen({
     }
     return results;
   }, [codeInput, hydratedCatalog]);
+
+  const adjustCaptureQty = (delta) => {
+    setCaptureState(prev => {
+      const currentRaw = String(prev.qtyInput ?? '').trim();
+      const parsed = currentRaw === '' ? 0 : parseFloat(currentRaw.replace(',', '.'));
+      const base = Number.isNaN(parsed) ? 0 : parsed;
+      const next = Math.max(0, Number((base + delta).toFixed(4)));
+      return {
+        ...prev,
+        qtyInput: String(next),
+        recountPrompt: null
+      };
+    });
+  };
 
   const commitCapture = async ({ mode = 'replace', asParcial = false, bypassDiffCheck = false }) => {
     const { product, qtyInput, note, etiqueta, existingContado, isRepeat, recountPrompt } = captureState;
@@ -486,18 +516,18 @@ export function InventarioCountingScreen({
         </div>
 
         {/* Switch de modo de escaneo */}
-        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
           <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
             Modo de captura:
           </span>
-          <div className="bg-slate-100 dark:bg-slate-800 p-1 rounded-full flex text-[11px] font-semibold">
+          <div className="bg-slate-100 dark:!bg-slate-950/80 p-1 rounded-full flex items-center flex-nowrap overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-w-full text-[11px] font-semibold border border-slate-200/70 dark:border-slate-700/80">
             <button
               type="button"
               onClick={() => setQuickMode(false)}
-              className={`px-3 py-1 rounded-full cursor-pointer transition-all ${
+              className={`px-3 py-1 rounded-full cursor-pointer transition-all whitespace-nowrap shrink-0 ${
                 !quickMode
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
-                  : 'text-slate-500 dark:text-slate-400'
+                  ? 'bg-white dark:!bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                  : 'text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
               }`}
             >
               Escaneo + Cantidad
@@ -505,10 +535,10 @@ export function InventarioCountingScreen({
             <button
               type="button"
               onClick={() => setQuickMode(true)}
-              className={`px-3 py-1 rounded-full cursor-pointer transition-all ${
+              className={`px-3 py-1 rounded-full cursor-pointer transition-all whitespace-nowrap shrink-0 ${
                 quickMode
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
-                  : 'text-slate-500 dark:text-slate-400'
+                  ? 'bg-white dark:!bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                  : 'text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
               }`}
             >
               Escaneo rápido (+1)
@@ -523,10 +553,21 @@ export function InventarioCountingScreen({
           <div className="flex-1 min-w-0">
             <FloatingInput
               ref={codeInputRef}
-              label="Escanear EAN, pistolear o buscar producto"
+              label="Escanear EAN o buscar producto"
               placeholder="Código de barras o descripción..."
+              icon={Search}
               value={codeInput}
               onChange={(e) => setCodeInput(e.target.value)}
+              endAdornment={codeInput ? (
+                <button
+                  type="button"
+                  onClick={() => setCodeInput('')}
+                  className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  aria-label="Limpiar búsqueda"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : null}
             />
           </div>
           <button
@@ -577,16 +618,24 @@ export function InventarioCountingScreen({
           <h3 className="text-sm font-bold text-slate-900 dark:text-white">
             Productos contados ({countsMap.size})
           </h3>
-          <div className="relative sm:w-64">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={listFilter}
-              onChange={(e) => setListFilter(e.target.value)}
-              placeholder="Filtrar contados..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-500"
-            />
-          </div>
+          <FloatingInput
+            label="Filtrar contados"
+            placeholder="EAN o descripción..."
+            icon={Search}
+            value={listFilter}
+            onChange={(e) => setListFilter(e.target.value)}
+            containerClassName="sm:w-72"
+            endAdornment={listFilter ? (
+              <button
+                type="button"
+                onClick={() => setListFilter('')}
+                className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                aria-label="Limpiar filtro"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            ) : null}
+          />
         </div>
 
         {countsList.length === 0 ? (
@@ -626,14 +675,22 @@ export function InventarioCountingScreen({
                       <span className="text-sm font-extrabold font-mono text-slate-900 dark:text-white block">
                         {formatExistencia(entry.contado)}
                       </span>
-                      {showDiff && (
-                        <span className={`text-[10px] font-mono font-semibold ${
-                          Math.abs(diff) < 1e-6
-                            ? 'text-emerald-600'
-                            : 'text-amber-600'
-                        }`}>
-                          {Math.abs(diff) < 1e-6 ? 'Exacto' : `POS ${formatExistencia(expected)} (${diff > 0 ? '+' : ''}${formatExistencia(diff)})`}
-                        </span>
+                      {isTotallyBlind ? (
+                        (entry.reconteo || Math.abs(diff) > 1e-6) && (
+                          <span className="text-[10px] font-mono font-semibold text-amber-600">
+                            {Math.abs(diff) > 1e-6 ? 'No coincide' : 'Recontado'}
+                          </span>
+                        )
+                      ) : (
+                        showDiff && (
+                          <span className={`text-[10px] font-mono font-semibold ${
+                            Math.abs(diff) < 1e-6
+                              ? 'text-emerald-600'
+                              : 'text-amber-600'
+                          }`}>
+                            {Math.abs(diff) < 1e-6 ? 'Exacto' : `POS ${formatExistencia(expected)} (${diff > 0 ? '+' : ''}${formatExistencia(diff)})`}
+                          </span>
+                        )
                       )}
                     </div>
                     <button
@@ -656,8 +713,18 @@ export function InventarioCountingScreen({
       </div>
 
       {/* Modal de captura / repetido / validación inmediata / etiquetas rápidas */}
-      {captureState.open && captureState.product && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+      {captureState.open && captureState.product && (() => {
+        const parsedInputQty = parseFloat(String(captureState.qtyInput ?? '').replace(',', '.'));
+        const showAbsentTag = Boolean(captureState.recountPrompt) ||
+          captureState.etiqueta === 'Ausente' ||
+          (!isBlind &&
+            captureState.qtyInput !== '' &&
+            !Number.isNaN(parsedInputQty) &&
+            Math.abs(parsedInputQty - Number(captureState.product.existenciaPos || 0)) > 1e-6);
+        const visibleTags = showAbsentTag ? DIFF_QUICK_TAGS : QUICK_TAGS;
+
+        const captureModal = (
+        <div className="fixed inset-0 z-[165] bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="bg-white dark:bg-slate-900 w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 border border-slate-200/80 dark:border-slate-800 space-y-4 shadow-2xl animate-fade-in">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
@@ -677,12 +744,12 @@ export function InventarioCountingScreen({
               </button>
             </div>
 
-            {(captureState.product.bloqueId !== bloqueId || captureState.product.existenciaPos <= 0) && (
+            {(captureState.product.bloqueId !== bloqueId || (!isTotallyBlind && captureState.product.existenciaPos <= 0)) && (
               <div className="p-3 rounded-2xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-300 space-y-0.5">
                 {captureState.product.bloqueId !== bloqueId && (
                   <p>• Pertenece a otro bloque (se registrará como <strong>fuera de bloque</strong> para consolidación global).</p>
                 )}
-                {captureState.product.existenciaPos <= 0 && (
+                {!isTotallyBlind && captureState.product.existenciaPos <= 0 && (
                   <p>• En POS tiene existencia <strong>{formatExistencia(captureState.product.existenciaPos)}</strong> (se registrará como <strong>sobrante / incidencia</strong>).</p>
                 )}
               </div>
@@ -700,17 +767,38 @@ export function InventarioCountingScreen({
               </div>
             )}
 
-            <FloatingInput
-              ref={qtyInputRef}
-              type="number"
-              step="any"
-              min="0"
-              autoFocus
-              label={captureState.isRepeat ? 'Cantidad a sumar o nuevo total' : 'Cantidad contada *'}
-              placeholder="Ej. 12"
-              value={captureState.qtyInput}
-              onChange={(e) => setCaptureState(prev => ({ ...prev, qtyInput: e.target.value, recountPrompt: null }))}
-            />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => adjustCaptureQty(-1)}
+                className="w-11 h-11 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 flex items-center justify-center text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer transition-all"
+                title="Disminuir 1"
+                aria-label="Disminuir 1"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+              <FloatingInput
+                ref={qtyInputRef}
+                type="number"
+                step="any"
+                min="0"
+                autoFocus
+                label={captureState.isRepeat ? 'Cantidad a sumar o nuevo total' : 'Cantidad contada *'}
+                placeholder="Ej. 12"
+                value={captureState.qtyInput}
+                onChange={(e) => setCaptureState(prev => ({ ...prev, qtyInput: e.target.value, recountPrompt: null }))}
+                className="text-center text-base font-mono font-extrabold"
+              />
+              <button
+                type="button"
+                onClick={() => adjustCaptureQty(1)}
+                className="w-11 h-11 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-95 flex items-center justify-center text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer transition-all"
+                title="Aumentar 1"
+                aria-label="Aumentar 1"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+            </div>
 
             {/* Validación inmediata tras capturar si difiere de existenciaPos */}
             {captureState.recountPrompt && (
@@ -719,9 +807,15 @@ export function InventarioCountingScreen({
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <div className="text-xs">
                     <p className="font-bold">Diferencia detectada</p>
-                    <p>
-                      El sistema esperaba <strong className="font-mono">{formatExistencia(captureState.recountPrompt.expected)}</strong> piezas y capturaste <strong className="font-mono">{formatExistencia(captureState.recountPrompt.entered)}</strong>.
-                    </p>
+                    {isTotallyBlind ? (
+                      <p>
+                        La cantidad capturada (<strong className="font-mono">{formatExistencia(captureState.recountPrompt.entered)}</strong>) no coincide con el registro del sistema. Verifica si deseas recontar o confirmar.
+                      </p>
+                    ) : (
+                      <p>
+                        El sistema esperaba <strong className="font-mono">{formatExistencia(captureState.recountPrompt.expected)}</strong> piezas y capturaste <strong className="font-mono">{formatExistencia(captureState.recountPrompt.entered)}</strong>.
+                      </p>
+                    )}
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2 pt-1">
@@ -749,7 +843,7 @@ export function InventarioCountingScreen({
             {/* Etiqueta rápida opcional + nota corta */}
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                {QUICK_TAGS.map(tag => {
+                {visibleTags.map(tag => {
                   const selected = captureState.etiqueta === tag;
                   return (
                     <button
@@ -812,11 +906,14 @@ export function InventarioCountingScreen({
             )}
           </div>
         </div>
-      )}
+        );
+
+        return typeof document !== 'undefined' ? createPortal(captureModal, document.body) : captureModal;
+      })()}
 
       {/* Modal de revisión de productos NO escaneados antes de Terminar Bloque */}
       {showMissingModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+        <div className="fixed inset-0 z-[165] bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="bg-white dark:bg-slate-900 w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-5 border border-slate-200/80 dark:border-slate-800 space-y-3 max-h-[85vh] flex flex-col shadow-2xl">
             <div className="flex items-start justify-between gap-2">
               <div>
@@ -840,12 +937,22 @@ export function InventarioCountingScreen({
 
             {unscannedExpectedItems.length > 0 && (
               <>
-                <input
-                  type="text"
+                <FloatingInput
+                  label="Buscar faltante"
+                  placeholder="EAN o descripción..."
+                  icon={Search}
                   value={missingSearch}
                   onChange={(e) => setMissingSearch(e.target.value)}
-                  placeholder="Buscar faltante por EAN o descripción..."
-                  className="w-full px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100"
+                  endAdornment={missingSearch ? (
+                    <button
+                      type="button"
+                      onClick={() => setMissingSearch('')}
+                      className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      aria-label="Limpiar búsqueda"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  ) : null}
                 />
                 <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 min-h-[180px]">
                   {filteredUnscanned.slice(0, 120).map(it => (
@@ -909,7 +1016,6 @@ export function InventarioCountingScreen({
         onClose={() => setIsScannerOpen(false)}
         isPaused={captureState.open || showMissingModal || dialog.isOpen}
         onDetected={(code) => {
-          setIsScannerOpen(false);
           openProductCapture(code);
         }}
       />

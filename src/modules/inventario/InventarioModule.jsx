@@ -3,10 +3,11 @@
  * La suscripción onSnapshot solo se activa mientras el módulo está abierto y sobre la sesión activa.
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ArrowLeft, WifiOff } from 'lucide-react';
 import { organizationService } from '../usuarios/organizationService';
-import { inventarioService, canUserAccessInventario } from './inventarioService';
+import { catalogService } from '../catalogo/catalogService';
+import { inventarioService, canUserAccessInventario, isUserSessionHost } from './inventarioService';
 import { inventarioStorage } from './inventarioStorage';
 import { InventarioSetupPanel } from './InventarioSetupPanel';
 import { InventarioBlocksLobby } from './InventarioBlocksLobby';
@@ -18,6 +19,7 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
   const hasAccess = canUserAccessInventario(currentUser);
 
   const [sedesList, setSedesList] = useState([]);
+  const [setupInitialMode, setSetupInitialMode] = useState('unirse');
   const [sessionCode, setSessionCode] = useState(() => inventarioService.getSavedActiveSessionCode());
   const [sessionDoc, setSessionDoc] = useState(null);
   const [hydratedCatalog, setHydratedCatalog] = useState(null);
@@ -27,6 +29,13 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
   const [activeBloqueId, setActiveBloqueId] = useState('');
   const [isRestoring, setIsRestoring] = useState(() => Boolean(inventarioService.getSavedActiveSessionCode()));
   const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
+
+  const viewRef = useRef(view);
+  const currentUserRef = useRef(currentUser);
+  useEffect(() => {
+    viewRef.current = view;
+    currentUserRef.current = currentUser;
+  }, [view, currentUser]);
 
   const [dialog, setDialog] = useState({
     isOpen: false,
@@ -39,11 +48,11 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
   });
   const closeDialog = () => setDialog(prev => ({ ...prev, isOpen: false }));
 
-  const showError = useCallback((msg, title = 'Aviso') => {
+  const showError = useCallback((msg, title = 'Aviso', variant = 'danger') => {
     setDialog({
       isOpen: true,
       type: 'alert',
-      variant: 'danger',
+      variant,
       title,
       message: msg,
       confirmText: 'Entendido',
@@ -65,8 +74,12 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
   useEffect(() => {
     if (!hasAccess) return;
     const unsubSedes = organizationService.subscribeSedes(setSedesList);
+    const unsubClean = catalogService.subscribeCleanCatalog();
+    const unsubRelated = catalogService.subscribeRelatedCodes();
     return () => {
       if (typeof unsubSedes === 'function') unsubSedes();
+      if (typeof unsubClean === 'function') unsubClean();
+      if (typeof unsubRelated === 'function') unsubRelated();
     };
   }, [hasAccess]);
 
@@ -80,8 +93,29 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
     let active = true;
     const restore = async () => {
       try {
-        const res = await inventarioService.joinSession(sessionCode);
+        const res = await inventarioService.joinSession(sessionCode, undefined, { isRestore: true });
         if (!active) return;
+
+        if (res.alreadyClosed) {
+          setSessionCode('');
+          setSessionDoc(null);
+          setHydratedCatalog(null);
+          setClosedOnlyView(false);
+          setActiveBloqueId('');
+          setView('lobby');
+          if (isUserSessionHost(res.sessionDoc, currentUserRef.current)) {
+            setSetupInitialMode('historial');
+          } else {
+            setSetupInitialMode('unirse');
+            showError(
+              `El inventario ${res.codigoSesion} fue cerrado por ${res.sessionDoc?.cerradoPor || 'el anfitrión'}. La sesión se cerró en este dispositivo.`,
+              'Sesión finalizada',
+              'primary'
+            );
+          }
+          return;
+        }
+
         setSessionDoc(res.sessionDoc);
         setHydratedCatalog(res.hydratedCatalog);
         setClosedOnlyView(Boolean(res.closedOnly));
@@ -108,21 +142,77 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
     };
     restore();
     return () => { active = false; };
-  }, [hasAccess, sessionCode, hydratedCatalog, closedOnlyView]);
+  }, [hasAccess, sessionCode, hydratedCatalog, closedOnlyView, showError]);
 
-  // Suscripción única ligera sobre inventarios/{codigoSesion}
+  // Suscripción única ligera sobre inventarios/{codigoSesion} (no se abre al consultar Historial)
   useEffect(() => {
-    if (!hasAccess || !sessionCode) return;
+    if (!hasAccess || !sessionCode || closedOnlyView) return;
     const unsub = inventarioService.subscribeSession(
       sessionCode,
       (docData) => {
-        if (docData) setSessionDoc(docData);
+        if (!docData) {
+          inventarioService.setSavedActiveSessionCode('');
+          setSessionCode('');
+          setSessionDoc(null);
+          setHydratedCatalog(null);
+          setActiveBloqueId('');
+          setView('lobby');
+          return;
+        }
+
+        if (docData.estado === 'cerrada') {
+          const userNow = currentUserRef.current;
+          const isHostNow = isUserSessionHost(docData, userNow);
+
+          // Si quien organizó está justo en la vista de cierre para exportar PDF/Excel, mantener esa pantalla abierta
+          if (viewRef.current === 'closing' && isHostNow) {
+            setSessionDoc(docData);
+            return;
+          }
+
+          // En todos los demás dispositivos/vistas, cerrar automáticamente la sesión y limpiar caché local
+          inventarioService.setSavedActiveSessionCode('');
+          inventarioStorage.clearSessionData(docData.codigoSesion || sessionCode).catch(() => {});
+          setSessionCode('');
+          setSessionDoc(null);
+          setHydratedCatalog(null);
+          setClosedOnlyView(false);
+          setActiveBloqueId('');
+          setView('lobby');
+          setSetupInitialMode(isHostNow ? 'historial' : 'unirse');
+
+          showError(
+            isHostNow
+              ? `El inventario ${docData.codigoSesion || sessionCode} fue finalizado. Ya puedes consultar o descargar su reporte desde Historial.`
+              : `El inventario ${docData.codigoSesion || sessionCode} fue cerrado por ${docData.cerradoPor || 'el anfitrión'}. La sesión se cerró en este dispositivo.`,
+            'Sesión finalizada',
+            'primary'
+          );
+          return;
+        }
+
+        setSessionDoc(docData);
       }
     );
     return () => {
       if (typeof unsub === 'function') unsub();
     };
-  }, [hasAccess, sessionCode]);
+  }, [hasAccess, sessionCode, closedOnlyView, showError]);
+
+  const handleOpenHistorySession = async (historyItem) => {
+    if (!historyItem?.codigoSesion) return;
+    try {
+      const res = await inventarioService.joinSession(historyItem.codigoSesion, undefined, { allowClosed: true });
+      setSessionCode(res.codigoSesion);
+      setSessionDoc(res.sessionDoc);
+      setHydratedCatalog(null);
+      setClosedOnlyView(true);
+      setActiveBloqueId('');
+      setView('closing');
+    } catch (err) {
+      showError(err?.message || 'No se pudo cargar el reporte de este inventario.');
+    }
+  };
 
   const handleSessionReady = async (res) => {
     setSessionCode(res.codigoSesion);
@@ -174,7 +264,7 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
     });
   };
 
-  const handleLeaveSession = () => {
+  const handleLeaveSession = (targetTab = 'unirse') => {
     inventarioService.setSavedActiveSessionCode('');
     setSessionCode('');
     setSessionDoc(null);
@@ -182,13 +272,16 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
     setClosedOnlyView(false);
     setActiveBloqueId('');
     setView('lobby');
+    if (typeof targetTab === 'string') {
+      setSetupInitialMode(targetTab);
+    }
   };
 
   if (!hasAccess) {
     return (
       <div className="max-w-xl mx-auto p-6 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 text-center space-y-3">
         <p className="text-sm font-bold text-slate-900 dark:text-white">Acceso restringido</p>
-        <p className="text-xs text-slate-500">No cuentas con permiso para el módulo de Inventario Físico.</p>
+        <p className="text-xs text-slate-500">No cuentas con permiso para el módulo de Inventario de Productos.</p>
         <button
           type="button"
           onClick={onBack}
@@ -236,9 +329,12 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
         </div>
       ) : !sessionDoc ? (
         <InventarioSetupPanel
+          key={setupInitialMode}
           currentUser={currentUser}
           sedesList={sedesList}
+          initialMode={setupInitialMode}
           onSessionReady={handleSessionReady}
+          onOpenHistorySession={handleOpenHistorySession}
           onError={(msg) => showError(msg)}
         />
       ) : view === 'counting' && activeBloque && hydratedCatalog ? (
@@ -261,6 +357,7 @@ export const InventarioModule = React.memo(function InventarioModule({ currentUs
           currentUser={currentUser}
           closedModeOnly={closedOnlyView}
           onBackToLobby={() => setView('lobby')}
+          onExitToHistory={() => handleLeaveSession('historial')}
         />
       ) : (
         <InventarioBlocksLobby

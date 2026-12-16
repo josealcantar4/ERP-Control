@@ -91,9 +91,9 @@ export function AdminUsersModule({ currentUser, onBack, onRefresh }) {
   const closeDialog = () => setDialog(prev => ({ ...prev, isOpen: false }));
 
   useEffect(() => {
-    const unsubUsers = userService.subscribeUsers((list) => setUsersList(list));
-    const unsubSedes = organizationService.subscribeSedes((list) => setSedesList(list));
-    const unsubAreas = organizationService.subscribeAreas((list) => setAreasList(list));
+    const unsubUsers = userService.subscribeUsers((list) => setUsersList(list), { realtime: true });
+    const unsubSedes = organizationService.subscribeSedes((list) => setSedesList(list), { realtime: true });
+    const unsubAreas = organizationService.subscribeAreas((list) => setAreasList(list), { realtime: true });
 
     const handleRefreshedUsers = (e) => {
       if (e.detail && Array.isArray(e.detail)) {
@@ -749,7 +749,7 @@ export function AdminUsersModule({ currentUser, onBack, onRefresh }) {
                         {user.roles?.includes('despachar') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">Despachar</span>}
                         {user.roles?.includes('material') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">Material</span>}
                         {user.roles?.includes('activos') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-300">Activos</span>}
-                        {user.roles?.includes('inventario_fisico') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200">Inventario Físico</span>}
+                        {user.roles?.includes('inventario_fisico') && <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200">Inventario de Productos</span>}
                         {(user.roles?.includes('admin') || user.username?.toLowerCase() === 'administrador') && (
                           <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200 flex items-center gap-1">
                             <Users className="w-3 h-3" />
@@ -1326,8 +1326,8 @@ function AdminUserModal({
 
               <div onClick={() => toggleRole('inventario_fisico')} className={`p-3 rounded-2xl border flex items-center justify-between cursor-pointer transition-all ${userForm.roles.includes('inventario_fisico') ? 'bg-rose-50/70 border-rose-400 text-rose-900 shadow-sm dark:bg-rose-950/40 dark:border-rose-500/50 dark:text-rose-200' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 dark:bg-slate-800/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-700/60'}`}>
                 <div>
-                  <span className="font-semibold text-xs block">Inventario Físico</span>
-                  <span className="text-[10px] text-slate-400 block mt-0.5">Crear o unirse a conteos físicos en sucursal</span>
+                  <span className="font-semibold text-xs block">Inventario de Productos</span>
+                  <span className="text-[10px] text-slate-400 block mt-0.5">Crear o unirse a conteos de productos en sucursal</span>
                 </div>
                 <div className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ml-2 ${userForm.roles.includes('inventario_fisico') ? 'bg-rose-600 text-white' : 'border border-slate-300 dark:border-slate-600'}`}>
                   {userForm.roles.includes('inventario_fisico') && <Check className="w-3 h-3 stroke-[3]" />}

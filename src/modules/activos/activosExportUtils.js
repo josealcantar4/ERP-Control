@@ -35,6 +35,26 @@ function formatSingleCompLine(c, idx) {
   return tech ? `${base} [${tech}]` : base;
 }
 
+function formatGroupSummaryForSheet1(asset) {
+  if (asset?.tipoRegistro !== 'grupo' || !Array.isArray(asset.componentes) || asset.componentes.length === 0) {
+    return '-';
+  }
+
+  const totalUnits = Array.isArray(asset.unidadesDetalle) && asset.unidadesDetalle.length > 0
+    ? asset.unidadesDetalle.length
+    : Math.max(1, Number(asset.cantidadInicial || 1));
+
+  let totalPieces = 0;
+  for (let u = 1; u <= totalUnits; u++) {
+    totalPieces += getAssetUnitComponents(asset, u).length;
+  }
+
+  if (totalUnits <= 1) {
+    return `${totalPieces} ${totalPieces === 1 ? 'pieza' : 'piezas'} (ver hoja "Desglose por Grupo")`;
+  }
+  return `${totalUnits} grupos • ${totalPieces} piezas en total (ver hoja "Desglose por Grupo")`;
+}
+
 function formatComponentsSummary(asset) {
   if (asset?.tipoRegistro !== 'grupo' || !Array.isArray(asset.componentes) || asset.componentes.length === 0) {
     return '-';
@@ -118,8 +138,10 @@ function getBajaTypeLabel(tipoBaja) {
 function buildFilterSubtitle(meta = {}) {
   const parts = [];
   if (meta.sede) parts.push(`Sede: ${meta.sede}`);
-  if (meta.area) parts.push(`Área: ${meta.area}`);
-  if (meta.subarea) parts.push(`Sub-área: ${meta.subarea}`);
+  if (meta.area === '__general__') parts.push('Área: General / Toda la sede');
+  else if (meta.area) parts.push(`Área: ${meta.area}`);
+  if (meta.subarea === '__none__') parts.push('Sub-área: Sin sub-área');
+  else if (meta.subarea) parts.push(`Sub-área: ${meta.subarea}`);
   if (meta.etiqueta) parts.push(`Etiqueta: ${meta.etiqueta}`);
   if (meta.estado && meta.estado !== 'todos') parts.push(`Estado: ${meta.estado}`);
   if (meta.condicion && meta.condicion !== 'todas') parts.push(`Condición: ${meta.condicion}`);
@@ -201,7 +223,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
     'MODELO',
     'NO. SERIE',
     'OBSERVACIONES',
-    'COMPONENTES DEL GRUPO',
+    'RESUMEN DEL GRUPO',
     'FECHA REGISTRO',
     'REGISTRADO POR'
   ];
@@ -215,6 +237,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
 
   const allBajasRows = [];
   const groupDetailRows = [];
+  let groupBlockSeq = 0;
 
   list.forEach((b, idx) => {
     const row = sheet.getRow(5 + idx);
@@ -224,7 +247,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
       b.tipoRegistro === 'grupo' ? 'Grupo / Kit' : 'Individual',
       b.etiquetaNombre || 'Sin etiqueta',
       b.sede || '',
-      b.area || '',
+      b.area || 'General',
       b.subarea || '-',
       Number(b.cantidadActiva ?? 0),
       Number(b.cantidadBaja ?? 0),
@@ -234,7 +257,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
       b.modelo || '',
       b.numeroSerie || '',
       b.observaciones || '',
-      formatComponentsSummary(b),
+      formatGroupSummaryForSheet1(b),
       formatDateShort(b.createdAt),
       b.createdByNombre || b.createdBy || ''
     ];
@@ -242,7 +265,7 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
       cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
       cell.border = thinBorder;
       cell.alignment = {
-        vertical: 'middle',
+        vertical: 'top',
         horizontal: [1, 3, 8, 9, 10, 11, 17].includes(colNum) ? 'center' : 'left',
         wrapText: true
       };
@@ -261,11 +284,15 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
 
       for (let g = 1; g <= totalGroups; g++) {
         const gComps = getAssetUnitComponents(b, g);
+        const currentGroupIdx = groupBlockSeq++;
         gComps.forEach((comp, cIdx) => {
           groupDetailRows.push({
             codigoBien: b.codigoInventario || '',
             paquete: b.nombre || '',
-            ubicacion: formatLocation(b),
+            etiqueta: b.etiquetaNombre || 'Sin etiqueta',
+            sede: b.sede || '',
+            area: b.area || 'General',
+            subarea: b.subarea || '-',
             grupoLabel: totalGroups > 1 ? `Grupo ${g}` : 'Grupo 1',
             piezaNum: cIdx + 1,
             piezaNombre: comp.nombre || '',
@@ -275,8 +302,12 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
             marca: comp.marca || '',
             modelo: comp.modelo || '',
             serie: comp.numeroSerie || '',
+            condicion: comp.condicionUso || b.condicionUso || 'Instalado',
             estado: comp.estado || 'En buen estado',
-            notas: comp.observaciones || ''
+            notas: comp.observaciones || '',
+            isFirstPieceOfAsset: g === 1 && cIdx === 0,
+            isFirstPieceOfGroup: cIdx === 0,
+            groupStripeIdx: currentGroupIdx
           });
         });
       }
@@ -308,13 +339,23 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
   });
 
   sheet.views = [{ state: 'frozen', ySplit: 4 }];
+  sheet.autoFilter = {
+    from: { row: 4, column: 1 },
+    to: { row: 4 + list.length, column: 18 }
+  };
+  sheet.pageSetup = {
+    orientation: 'landscape',
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 0
+  };
   autoFitExcelSheet(sheet, 4, 5, {
     1: { min: 15, max: 20 },
     2: { min: 24, max: 38 },
     8: { min: 10, max: 14 },
     9: { min: 10, max: 14 },
     15: { min: 22, max: 45 },
-    16: { min: 36, max: 72 },
+    16: { min: 32, max: 48 },
     17: { min: 18, max: 22 },
     18: { min: 18, max: 36 }
   });
@@ -324,32 +365,58 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
     groupSheet.columns = [
       { key: 'codigoBien', width: 16 },
       { key: 'paquete', width: 26 },
-      { key: 'ubicacion', width: 26 },
+      { key: 'etiqueta', width: 16 },
+      { key: 'sede', width: 16 },
+      { key: 'area', width: 18 },
+      { key: 'subarea', width: 18 },
       { key: 'grupoLabel', width: 12 },
-      { key: 'piezaNum', width: 8 },
-      { key: 'piezaNombre', width: 24 },
+      { key: 'piezaNum', width: 7 },
+      { key: 'piezaNombre', width: 26 },
       { key: 'codigoPieza', width: 22 },
       { key: 'marca', width: 16 },
       { key: 'modelo', width: 20 },
       { key: 'serie', width: 22 },
+      { key: 'condicion', width: 14 },
       { key: 'estado', width: 16 },
-      { key: 'notas', width: 36 }
+      { key: 'notas', width: 40 }
     ];
 
-    const ghRow = groupSheet.getRow(1);
+    groupSheet.mergeCells('A1:P1');
+    const gTitleCell = groupSheet.getCell('A1');
+    gTitleCell.value = 'DESGLOSE DETALLADO POR GRUPO Y PIEZA';
+    gTitleCell.font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+    gTitleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    gTitleCell.alignment = { vertical: 'middle', horizontal: 'center' };
+    groupSheet.getRow(1).height = 28;
+
+    groupSheet.mergeCells('A2:P2');
+    const gSubCell = groupSheet.getCell('A2');
+    gSubCell.value = `${buildFilterSubtitle(filtersMeta)}   •   Total piezas desglosadas: ${groupDetailRows.length}`;
+    gSubCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF334155' } };
+    gSubCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    gSubCell.alignment = { vertical: 'middle', horizontal: 'center' };
+    groupSheet.getRow(2).height = 22;
+
+    groupSheet.getRow(3).height = 8;
+
+    const ghRow = groupSheet.getRow(4);
     ghRow.values = [
       'CÓDIGO BIEN',
       'PAQUETE / GRUPO',
-      'UBICACIÓN',
+      'ETIQUETA',
+      'SEDE',
+      'ÁREA',
+      'SUB-ÁREA',
       'GRUPO',
       '#',
-      'PIEZA',
+      'PIEZA / COMPONENTE',
       'CÓDIGO PIEZA',
       'MARCA',
       'MODELO',
       'NO. SERIE',
+      'CONDICIÓN',
       'ESTADO',
-      'NOTAS PIEZA'
+      'NOTAS / OBSERVACIONES'
     ];
     ghRow.height = 24;
     ghRow.eachCell((cell) => {
@@ -359,12 +426,18 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
       cell.border = thinBorder;
     });
 
+    const groupSeparatorTop = { style: 'medium', color: { argb: 'FF94A3B8' } };
+    const assetSeparatorTop = { style: 'medium', color: { argb: 'FF334155' } };
+
     groupDetailRows.forEach((item, idx) => {
-      const r = groupSheet.getRow(2 + idx);
+      const r = groupSheet.getRow(5 + idx);
       r.values = [
         item.codigoBien,
         item.paquete,
-        item.ubicacion,
+        item.etiqueta,
+        item.sede,
+        item.area,
+        item.subarea,
         item.grupoLabel,
         item.piezaNum,
         item.piezaNombre,
@@ -372,30 +445,62 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
         item.marca,
         item.modelo,
         item.serie,
+        item.condicion,
         item.estado,
         item.notas
       ];
       r.eachCell({ includeEmpty: true }, (cell, colNum) => {
-        cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
-        cell.border = thinBorder;
+        const isDisposedRow = item.estado === 'Dado de baja';
+        cell.font = {
+          name: 'Calibri',
+          size: 10,
+          bold: colNum === 7 || (colNum === 15 && isDisposedRow),
+          color: { argb: colNum === 15 && isDisposedRow ? 'FFB91C1C' : 'FF0F172A' }
+        };
+        cell.border = {
+          top: idx > 0 && item.isFirstPieceOfAsset
+            ? assetSeparatorTop
+            : (idx > 0 && item.isFirstPieceOfGroup ? groupSeparatorTop : thinBorder.top),
+          left: thinBorder.left,
+          bottom: thinBorder.bottom,
+          right: thinBorder.right
+        };
         cell.alignment = {
-          vertical: 'middle',
-          horizontal: [1, 4, 5, 7, 11].includes(colNum) ? 'center' : 'left',
+          vertical: 'top',
+          horizontal: [1, 7, 8, 10, 14, 15].includes(colNum) ? 'center' : 'left',
           wrapText: true
         };
-        if ([1, 7, 10].includes(colNum)) {
+        if ([1, 10, 13].includes(colNum)) {
           cell.numFmt = '@';
         }
-        if (idx % 2 === 1) {
+        if (colNum === 15 && isDisposedRow) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+        } else if (item.groupStripeIdx % 2 === 1) {
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
         }
       });
     });
 
-    groupSheet.views = [{ state: 'frozen', ySplit: 1 }];
-    autoFitExcelSheet(groupSheet, 1, 2, {
-      5: { min: 6, max: 8 },
-      12: { min: 24, max: 52 }
+    groupSheet.views = [{ state: 'frozen', ySplit: 4 }];
+    groupSheet.autoFilter = {
+      from: { row: 4, column: 1 },
+      to: { row: 4 + groupDetailRows.length, column: 16 }
+    };
+    groupSheet.pageSetup = {
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0
+    };
+    autoFitExcelSheet(groupSheet, 4, 5, {
+      1: { min: 15, max: 20 },
+      2: { min: 22, max: 32 },
+      7: { min: 11, max: 14 },
+      8: { min: 6, max: 8 },
+      9: { min: 22, max: 38 },
+      10: { min: 20, max: 26 },
+      13: { min: 16, max: 26 },
+      16: { min: 24, max: 60 }
     });
   }
 
@@ -453,14 +558,27 @@ export async function exportActivosExcel(bienes = [], filtersMeta = {}) {
         cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
         cell.border = thinBorder;
         cell.alignment = {
-          vertical: 'middle',
+          vertical: 'top',
           horizontal: [1, 4, 5, 6].includes(colNum) ? 'center' : 'left',
           wrapText: true
         };
+        if (idx % 2 === 1) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+        }
       });
     });
 
     bajaSheet.views = [{ state: 'frozen', ySplit: 1 }];
+    bajaSheet.autoFilter = {
+      from: { row: 1, column: 1 },
+      to: { row: 1 + allBajasRows.length, column: 10 }
+    };
+    bajaSheet.pageSetup = {
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0
+    };
     autoFitExcelSheet(bajaSheet, 1, 2, {
       6: { min: 10, max: 14 },
       8: { min: 26, max: 50 },

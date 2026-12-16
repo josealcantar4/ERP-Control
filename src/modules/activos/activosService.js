@@ -333,6 +333,94 @@ export function normalizeAssetStr(str) {
     .toLowerCase();
 }
 
+export function getAreasForAssetSede(sedeName, sedesList = [], areasList = [], extraAreas = []) {
+  const sedeMatch = sedesList.find(s => normalizeAssetStr(s.nombre) === normalizeAssetStr(sedeName));
+  const baseList = (sedeMatch && Array.isArray(sedeMatch.areas) && sedeMatch.areas.length > 0)
+    ? sedeMatch.areas.map(ref => {
+        const found = areasList.find(a => a.id === ref || normalizeAssetStr(a.nombre) === normalizeAssetStr(ref));
+        return found ? found.nombre : ref;
+      })
+    : areasList.map(a => a.nombre);
+
+  const merged = [...baseList];
+  extraAreas.forEach((extra) => {
+    const trimmed = String(extra || '').trim();
+    if (trimmed && !merged.some(a => normalizeAssetStr(a) === normalizeAssetStr(trimmed))) {
+      merged.push(trimmed);
+    }
+  });
+  return merged;
+}
+
+export function matchesAssetFilters(b, {
+  sede = '',
+  area = '',
+  subarea = '',
+  etiqueta = '',
+  estado = 'todos',
+  condicion = 'todas',
+  search = ''
+} = {}) {
+  if (!b) return false;
+  if (sede && normalizeAssetStr(b.sede) !== normalizeAssetStr(sede)) return false;
+
+  if (area === '__general__') {
+    if (normalizeAssetStr(b.area) !== '') return false;
+  } else if (area && normalizeAssetStr(b.area) !== normalizeAssetStr(area)) {
+    return false;
+  }
+
+  if (subarea === '__none__') {
+    if (normalizeAssetStr(b.subarea) !== '') return false;
+  } else if (subarea && normalizeAssetStr(b.subarea) !== normalizeAssetStr(subarea)) {
+    return false;
+  }
+
+  if (etiqueta && normalizeAssetStr(b.etiquetaNombre) !== normalizeAssetStr(etiqueta)) return false;
+
+  if (estado === 'En buen estado') {
+    if (b.estado !== 'En buen estado' || Number(b.cantidadActiva ?? 0) === 0) return false;
+  } else if (estado === 'Dado de baja') {
+    if (b.estado !== 'Dado de baja' && Number(b.cantidadBaja ?? 0) === 0) return false;
+  } else if (estado === 'parciales') {
+    if (!(Number(b.cantidadActiva ?? 0) > 0 && Number(b.cantidadBaja ?? 0) > 0)) return false;
+  }
+
+  if (condicion !== 'todas' && b.condicionUso !== condicion) return false;
+
+  const q = String(search || '').trim().toLowerCase();
+  if (q) {
+    const hay = [
+      b.codigoInventario,
+      b.nombre,
+      b.etiquetaNombre,
+      b.sede,
+      b.area,
+      b.subarea,
+      b.marca,
+      b.modelo,
+      b.numeroSerie,
+      b.observaciones,
+      ...(Array.isArray(b.componentes)
+        ? b.componentes.flatMap(c => [c.nombre, c.marca, c.modelo, c.numeroSerie, c.codigoComponente, c.observaciones])
+        : []),
+      ...(Array.isArray(b.unidadesDetalle)
+        ? b.unidadesDetalle.flatMap(u =>
+            Array.isArray(u?.componentes)
+              ? u.componentes.flatMap(c => [c.nombre, c.marca, c.modelo, c.numeroSerie, c.codigoComponente, c.observaciones])
+              : []
+          )
+        : [])
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+
+  return true;
+}
+
 export function isAssetAdmin(user) {
   if (!user) return false;
   const username = (user.username || '').trim().toLowerCase();

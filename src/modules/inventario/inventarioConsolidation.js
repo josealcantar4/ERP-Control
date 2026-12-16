@@ -240,3 +240,139 @@ export function consolidateInventory({
     inconsistencias
   };
 }
+
+export function formatDurationMs(ms) {
+  const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (totalSec <= 0) return '-';
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+  }
+  if (mins > 0) {
+    return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  }
+  return `${secs}s`;
+}
+
+export function formatAvgSeconds(sec) {
+  const val = Number(sec || 0);
+  if (!Number.isFinite(val) || val <= 0) return '-';
+  if (val >= 60) {
+    const mins = Math.floor(val / 60);
+    const rem = Math.round(val % 60);
+    return `${mins}m ${String(rem).padStart(2, '0')}s/prod`;
+  }
+  return `${val.toFixed(1)} s/prod`;
+}
+
+/**
+ * Calcula las marcas de tiempo globales y por bloque (desde el 1er escaneo hasta fin de bloque),
+ * duración total, tiempo acumulado de conteo y promedio por producto escaneado.
+ */
+export function computeTimingMetrics({ sessionDoc, consolidation, closedAtIso = '' }) {
+  const bloquesMap = sessionDoc?.bloques || {};
+  const effectiveCloseIso = closedAtIso || sessionDoc?.cerradoEn || new Date().toISOString();
+
+  const resumenBloques = Object.values(bloquesMap)
+    .map((blk) => {
+      const escaneados = Number(blk.escaneados || 0);
+      const primerEscaneoEn = blk.primerEscaneoEn || '';
+      const finEn = blk.cerradoForzado
+        ? (blk.ultimoEscaneoEn || blk.completadoEn || (primerEscaneoEn ? effectiveCloseIso : ''))
+        : (blk.completadoEn || blk.ultimoEscaneoEn || (primerEscaneoEn ? effectiveCloseIso : ''));
+
+      let duracionMs = 0;
+      if (primerEscaneoEn && finEn) {
+        const startMs = Date.parse(primerEscaneoEn);
+        const endMs = Date.parse(finEn);
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+          duracionMs = endMs - startMs;
+        }
+      } else if (Number(blk.duracionMs || 0) > 0) {
+        duracionMs = Number(blk.duracionMs);
+      }
+
+      const promedioSegPorProducto = escaneados > 0 && duracionMs > 0
+        ? Number((duracionMs / 1000 / escaneados).toFixed(2))
+        : 0;
+
+      return {
+        id: blk.id || '',
+        label: blk.label || blk.id || '-',
+        dept: blk.dept || '',
+        responsable: blk.asignadoNombre || '-',
+        estado: blk.estado || 'disponible',
+        cerradoForzado: Boolean(blk.cerradoForzado),
+        esperados: Number(blk.esperados || 0),
+        escaneados,
+        primerEscaneoEn,
+        finEn,
+        duracionMs,
+        promedioSegPorProducto
+      };
+    })
+    .sort((a, b) => {
+      if (a.primerEscaneoEn && b.primerEscaneoEn) {
+        return a.primerEscaneoEn.localeCompare(b.primerEscaneoEn);
+      }
+      if (a.primerEscaneoEn) return -1;
+      if (b.primerEscaneoEn) return 1;
+      return a.label.localeCompare(b.label);
+    });
+
+  let earliestStartMs = Infinity;
+  let latestEndMs = 0;
+  let tiempoAcumuladoMs = 0;
+  let totalEscaneadosBloques = 0;
+
+  for (const b of resumenBloques) {
+    if (b.primerEscaneoEn) {
+      const s = Date.parse(b.primerEscaneoEn);
+      if (Number.isFinite(s) && s < earliestStartMs) earliestStartMs = s;
+    }
+    if (b.finEn) {
+      const e = Date.parse(b.finEn);
+      if (Number.isFinite(e) && e > latestEndMs) latestEndMs = e;
+    }
+    if (b.duracionMs > 0) {
+      tiempoAcumuladoMs += b.duracionMs;
+      totalEscaneadosBloques += b.escaneados;
+    }
+  }
+
+  const primerEscaneoEn = Number.isFinite(earliestStartMs)
+    ? new Date(earliestStartMs).toISOString()
+    : (sessionDoc?.creadoEn || '');
+
+  const closeMs = Date.parse(effectiveCloseIso);
+  const finalEndMs = latestEndMs > 0
+    ? (Number.isFinite(closeMs) ? Math.max(latestEndMs, closeMs) : latestEndMs)
+    : (Number.isFinite(closeMs) ? closeMs : 0);
+  const ultimoCierreEn = finalEndMs > 0 ? new Date(finalEndMs).toISOString() : effectiveCloseIso;
+
+  const duracionSesionMs = Number.isFinite(earliestStartMs) && finalEndMs >= earliestStartMs
+    ? finalEndMs - earliestStartMs
+    : tiempoAcumuladoMs;
+
+  const totalEscaneados = totalEscaneadosBloques > 0
+    ? totalEscaneadosBloques
+    : Number(consolidation?.kpis?.totalEscaneadosUnicos || 0);
+
+  const promedioSegPorProducto = totalEscaneados > 0 && tiempoAcumuladoMs > 0
+    ? Number((tiempoAcumuladoMs / 1000 / totalEscaneados).toFixed(2))
+    : 0;
+
+  return {
+    tiempos: {
+      primerEscaneoEn,
+      ultimoCierreEn,
+      duracionSesionMs,
+      tiempoAcumuladoMs,
+      totalEscaneados,
+      promedioSegPorProducto
+    },
+    resumenBloques
+  };
+}

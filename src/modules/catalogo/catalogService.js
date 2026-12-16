@@ -44,6 +44,7 @@ const STORAGE_KEY_DUPLICATES = 'erp_catalog_duplicates_count';
 const STORAGE_KEY_CODE_VERSION = 'erp_catalog_code_version';
 const CURRENT_CODE_VERSION = 'v7_dept_col_p';
 const STORAGE_KEY_RELATED = 'erp_catalog_related_codes';
+const STORAGE_KEY_RELATED_CURSOR = 'erp_related_codes_last_updated_at';
 const STORAGE_KEY_CLEAN_CURSOR = 'erp_clean_catalog_last_updated_at';
 const STORAGE_KEY_INACTIVE_CODES = 'erp_catalog_inactive_codes';
 
@@ -104,9 +105,15 @@ function getMaxCleanUpdatedAt(items = []) {
   }
   return maxIso;
 }
+function filterActiveRelatedItems(items = []) {
+  return (items || []).filter(it => it && !it.eliminado && it.codigo);
+}
+
 const relatedCodesCallbacks = new Set();
 let globalRelatedCodesUnsub = null;
 let globalRelatedAuthUnsub = null;
+let relatedSubActive = false;
+let relatedSubSubscribersCount = 0;
 
 function getLocalRelatedData(fallback = []) {
   try {
@@ -883,6 +890,16 @@ export const catalogService = {
       ]);
       if (relSnap && relSnap.exists()) {
         const relData = { codigo: relSnap.id, ...relSnap.data() };
+        if (relData.eliminado) {
+          await deleteLocalItem(STORE_RELATED, cleanBarcode).catch(() => {});
+          const currentList = getLocalRelatedData([]);
+          const filtered = currentList.filter(r => r.codigo !== cleanBarcode);
+          if (filtered.length !== currentList.length) {
+            saveLocalRelatedData(filtered);
+            relatedMemoryCache = filtered;
+          }
+          return null;
+        }
         await saveLocalBatch(STORE_RELATED, [relData]).catch(() => {});
         const currentList = getLocalRelatedData([]);
         saveLocalRelatedData([relData, ...currentList.filter(r => r.codigo !== cleanBarcode)]);
@@ -915,12 +932,13 @@ export const catalogService = {
     try {
       const dbItems = await getAllLocalItems(STORE_RELATED);
       if (dbItems && dbItems.length > 0) {
-        relatedMemoryCache = dbItems;
-        saveLocalRelatedData(dbItems);
-        return dbItems.sort((a, b) => (a.descripcion || '').localeCompare(b.descripcion || ''));
+        const activeItems = filterActiveRelatedItems(dbItems);
+        relatedMemoryCache = activeItems;
+        saveLocalRelatedData(activeItems);
+        return activeItems.sort((a, b) => (a.descripcion || '').localeCompare(b.descripcion || ''));
       }
     } catch (_) {}
-    const local = getLocalRelatedData([]);
+    const local = filterActiveRelatedItems(getLocalRelatedData([]));
     relatedMemoryCache = local;
     return local.sort((a, b) => (a.descripcion || '').localeCompare(b.descripcion || ''));
   },
@@ -930,17 +948,17 @@ export const catalogService = {
     if (!clean) return null;
 
     if (relatedMemoryCache) {
-      const found = relatedMemoryCache.find(r => r.codigo === clean);
+      const found = relatedMemoryCache.find(r => r.codigo === clean && !r.eliminado);
       if (found) return found;
     }
 
     try {
       const item = await getLocalItem(STORE_RELATED, clean);
-      if (item) return item;
+      if (item && !item.eliminado) return item;
     } catch (_) {}
 
     const localList = getLocalRelatedData([]);
-    const foundLocal = localList.find(r => r.codigo === clean);
+    const foundLocal = localList.find(r => r.codigo === clean && !r.eliminado);
     if (foundLocal) return foundLocal;
 
     if (isFirebaseConfigured && db && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
@@ -949,9 +967,19 @@ export const catalogService = {
         const snap = await getDoc(docRef);
         if (snap && snap.exists()) {
           const data = { codigo: snap.id, ...snap.data() };
+          if (data.eliminado) {
+            await deleteLocalItem(STORE_RELATED, clean).catch(() => {});
+            const current = getLocalRelatedData([]);
+            const cleaned = current.filter(c => c.codigo !== clean);
+            if (cleaned.length !== current.length) {
+              saveLocalRelatedData(cleaned);
+            }
+            relatedMemoryCache = filterActiveRelatedItems(cleaned);
+            return null;
+          }
           await saveLocalBatch(STORE_RELATED, [data]).catch(() => {});
           const current = getLocalRelatedData([]);
-          const updated = [data, ...current.filter(c => c.codigo !== clean)];
+          const updated = [data, ...current.filter(c => c.codigo !== clean && !c.eliminado)];
           saveLocalRelatedData(updated);
           relatedMemoryCache = updated;
           return data;
@@ -1085,6 +1113,9 @@ export const catalogService = {
         codigoMaestro: cleanCodigoMaestro,
         descripcion,
         notas,
+        eliminado: false,
+        deletedAt: null,
+        deletedBy: null,
         createdAt: existing?.createdAt || now,
         createdBy: existing?.createdBy || currentUser?.username || 'sistema',
         createdByName: existing?.createdByName || currentUser?.nombre || 'Personal',
@@ -1101,7 +1132,7 @@ export const catalogService = {
 
     const current = getLocalRelatedData([]);
     const codeSet = new Set(cleanCodigos);
-    const updated = [...itemsToSave, ...current.filter(r => !codeSet.has(r.codigo))];
+    const updated = filterActiveRelatedItems([...itemsToSave, ...current.filter(r => !codeSet.has(r.codigo))]);
     saveLocalRelatedData(updated);
     relatedMemoryCache = updated;
     memoryCache = null;
@@ -1113,7 +1144,13 @@ export const catalogService = {
           const docRef = doc(db, 'codigos_relacionados', it.codigo);
           batch.set(docRef, it, { merge: true });
         });
-        await batch.commit();
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          batch.commit().catch((err) => {
+            console.warn('Guardado de códigos relacionados encolado (offline):', err);
+          });
+        } else {
+          await batch.commit();
+        }
       } catch (err) {
         console.warn('Error guardando códigos relacionados en Firestore (modo offline):', err);
       }
@@ -1145,15 +1182,29 @@ export const catalogService = {
       console.warn('Error eliminando de IndexedDB (usando fallback local):', e);
     }
     const current = getLocalRelatedData([]);
-    const updated = current.filter(r => r.codigo !== cleanCodigo);
+    const updated = filterActiveRelatedItems(current.filter(r => r.codigo !== cleanCodigo));
     saveLocalRelatedData(updated);
     relatedMemoryCache = updated;
     memoryCache = null;
 
     if (isFirebaseConfigured && db) {
+      const now = new Date().toISOString();
+      const softDeletePayload = {
+        codigo: cleanCodigo,
+        eliminado: true,
+        updatedAt: now,
+        deletedAt: now,
+        deletedBy: currentUser?.username || 'admin'
+      };
       try {
         const docRef = doc(db, 'codigos_relacionados', cleanCodigo);
-        await deleteDoc(docRef);
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setDoc(docRef, softDeletePayload, { merge: true }).catch((err) => {
+            console.warn('Eliminación lógica de código relacionado encolada (offline):', err);
+          });
+        } else {
+          await setDoc(docRef, softDeletePayload, { merge: true });
+        }
       } catch (err) {
         console.warn('Error eliminando código relacionado de Firestore:', err);
       }
@@ -1175,8 +1226,10 @@ export const catalogService = {
         return await this.getRelatedCodes();
       }
 
+      const syncStartedAt = new Date().toISOString();
       const snap = await getDocs(collection(db, 'codigos_relacionados'));
-      const items = snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
+      const allDocs = snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
+      const items = filterActiveRelatedItems(allDocs);
 
       try {
         const database = await openDB();
@@ -1196,6 +1249,11 @@ export const catalogService = {
         console.warn('Error guardando códigos relacionados en IndexedDB:', idbErr);
       }
 
+      const maxCursor = getMaxCleanUpdatedAt(allDocs) || syncStartedAt;
+      try {
+        localStorage.setItem(STORAGE_KEY_RELATED_CURSOR, maxCursor);
+      } catch (_) {}
+
       saveLocalRelatedData(items);
       relatedMemoryCache = items;
       memoryCache = null;
@@ -1209,6 +1267,9 @@ export const catalogService = {
   },
 
   subscribeRelatedCodes(onUpdate) {
+    relatedSubSubscribersCount += 1;
+    let unsubscribed = false;
+
     if (typeof onUpdate === 'function') {
       relatedCodesCallbacks.add(onUpdate);
     }
@@ -1219,43 +1280,170 @@ export const catalogService = {
       }
     });
 
-    const setupFirestoreSub = () => {
-      if (globalRelatedCodesUnsub || !isFirebaseConfigured || !db) return;
+    const setupFirestoreSub = async () => {
+      if (!relatedSubActive || globalRelatedCodesUnsub || !isFirebaseConfigured || !db) return;
       try {
+        let localItems = [];
+        try {
+          const idbItems = await getAllLocalItems(STORE_RELATED);
+          if (Array.isArray(idbItems) && idbItems.length > 0) {
+            localItems = filterActiveRelatedItems(idbItems);
+          }
+        } catch (_) {}
+
+        if (localItems.length === 0) {
+          localItems = filterActiveRelatedItems(getLocalRelatedData([]));
+        }
+
+        if (!relatedSubActive || globalRelatedCodesUnsub) return;
+
+        if (localItems.length > 0) {
+          relatedMemoryCache = localItems;
+        }
+
+        let hasLocalMarker = false;
+        let storedCursor = '';
+        try {
+          hasLocalMarker = localStorage.getItem(STORAGE_KEY_RELATED) !== null;
+          storedCursor = localStorage.getItem(STORAGE_KEY_RELATED_CURSOR) || '';
+        } catch (_) {}
+
+        const inferredCursor = storedCursor || getMaxCleanUpdatedAt(localItems);
+        const isIncremental = Boolean(inferredCursor && (localItems.length > 0 || (storedCursor && hasLocalMarker)));
+        const syncStartedAt = new Date().toISOString();
+
+        const relatedQuery = isIncremental
+          ? query(collection(db, 'codigos_relacionados'), where('updatedAt', '>', inferredCursor))
+          : collection(db, 'codigos_relacionados');
+
+        let handledInitialFullSync = isIncremental;
+        let knownCursor = inferredCursor || '';
+
         globalRelatedCodesUnsub = onSnapshot(
-          collection(db, 'codigos_relacionados'),
+          relatedQuery,
           async (snap) => {
-            const items = snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
-            if (snap.docChanges().length > 0) {
+            if (!relatedSubActive) return;
+
+            let nextItems = null;
+            let maxDocUpdatedAt = '';
+            const allSnapDocs = snap.docs.map(d => ({ codigo: d.id, ...d.data() }));
+            allSnapDocs.forEach((docObj) => {
+              if (docObj?.updatedAt && typeof docObj.updatedAt === 'string' && docObj.updatedAt > maxDocUpdatedAt) {
+                maxDocUpdatedAt = docObj.updatedAt;
+              }
+            });
+
+            if (!handledInitialFullSync) {
+              handledInitialFullSync = true;
+              const activeFull = filterActiveRelatedItems(allSnapDocs);
               try {
                 const database = await openDB();
                 if (database.objectStoreNames.contains(STORE_RELATED)) {
                   await new Promise((resolve, reject) => {
                     const tx = database.transaction(STORE_RELATED, 'readwrite');
                     const store = tx.objectStore(STORE_RELATED);
-                    snap.docChanges().forEach(change => {
-                      const it = { codigo: change.doc.id, ...change.doc.data() };
-                      if (change.type === 'removed') {
-                        store.delete(change.doc.id);
-                      } else {
-                        store.put(it);
-                      }
-                    });
+                    const clearReq = store.clear();
+                    clearReq.onsuccess = () => {
+                      activeFull.forEach(it => store.put(it));
+                    };
                     tx.oncomplete = () => resolve();
                     tx.onerror = () => reject(tx.error);
                   });
                 }
               } catch (_) {}
+              nextItems = activeFull;
+            } else {
+              const changes = snap.docChanges();
+              if (changes.length > 0) {
+                const baseList = relatedMemoryCache || localItems || [];
+                const baseMap = new Map();
+                baseList.forEach(it => {
+                  if (it && !it.eliminado && it.codigo) {
+                    baseMap.set(String(it.codigo), it);
+                  }
+                });
+
+                try {
+                  const database = await openDB();
+                  if (database.objectStoreNames.contains(STORE_RELATED)) {
+                    await new Promise((resolve, reject) => {
+                      const tx = database.transaction(STORE_RELATED, 'readwrite');
+                      const store = tx.objectStore(STORE_RELATED);
+                      changes.forEach(change => {
+                        const it = { codigo: change.doc.id, ...change.doc.data() };
+                        if (it.updatedAt && typeof it.updatedAt === 'string' && it.updatedAt > maxDocUpdatedAt) {
+                          maxDocUpdatedAt = it.updatedAt;
+                        }
+                        if (change.type === 'removed' || it.eliminado) {
+                          store.delete(change.doc.id);
+                          baseMap.delete(String(change.doc.id));
+                        } else {
+                          store.put(it);
+                          baseMap.set(String(change.doc.id), it);
+                        }
+                      });
+                      tx.oncomplete = () => resolve();
+                      tx.onerror = () => reject(tx.error);
+                    });
+                  } else {
+                    changes.forEach(change => {
+                      const it = { codigo: change.doc.id, ...change.doc.data() };
+                      if (it.updatedAt && typeof it.updatedAt === 'string' && it.updatedAt > maxDocUpdatedAt) {
+                        maxDocUpdatedAt = it.updatedAt;
+                      }
+                      if (change.type === 'removed' || it.eliminado) {
+                        baseMap.delete(String(change.doc.id));
+                      } else {
+                        baseMap.set(String(change.doc.id), it);
+                      }
+                    });
+                  }
+                } catch (_) {
+                  changes.forEach(change => {
+                    const it = { codigo: change.doc.id, ...change.doc.data() };
+                    if (change.type === 'removed' || it.eliminado) {
+                      baseMap.delete(String(change.doc.id));
+                    } else {
+                      baseMap.set(String(change.doc.id), it);
+                    }
+                  });
+                }
+
+                nextItems = filterActiveRelatedItems(Array.from(baseMap.values()));
+              } else {
+                const candidateCursor = maxDocUpdatedAt || knownCursor || syncStartedAt;
+                if (candidateCursor > knownCursor) {
+                  knownCursor = candidateCursor;
+                  try {
+                    localStorage.setItem(STORAGE_KEY_RELATED_CURSOR, knownCursor);
+                  } catch (_) {}
+                }
+                return;
+              }
             }
 
-            saveLocalRelatedData(items);
-            relatedMemoryCache = items;
-            memoryCache = null;
-            relatedCodesCallbacks.forEach(cb => {
+            if (nextItems) {
+              nextItems.sort((a, b) => (a.descripcion || '').localeCompare(b.descripcion || ''));
+              saveLocalRelatedData(nextItems);
+              relatedMemoryCache = nextItems;
+              localItems = nextItems;
+              memoryCache = null;
+
+              const nextCursor = [knownCursor, maxDocUpdatedAt, !isIncremental ? syncStartedAt : '']
+                .filter(Boolean)
+                .sort()
+                .pop() || new Date().toISOString();
+              knownCursor = nextCursor;
               try {
-                cb(items);
+                localStorage.setItem(STORAGE_KEY_RELATED_CURSOR, knownCursor);
               } catch (_) {}
-            });
+
+              relatedCodesCallbacks.forEach(cb => {
+                try {
+                  cb(nextItems);
+                } catch (_) {}
+              });
+            }
           },
           (err) => {
             if (err?.code !== 'permission-denied') {
@@ -1269,11 +1457,12 @@ export const catalogService = {
     };
 
     if (isFirebaseConfigured && db && !globalRelatedCodesUnsub) {
+      relatedSubActive = true;
       if (auth?.currentUser) {
         setupFirestoreSub();
       } else if (auth && typeof auth.onAuthStateChanged === 'function' && !globalRelatedAuthUnsub) {
         globalRelatedAuthUnsub = auth.onAuthStateChanged((user) => {
-          if (user && relatedCodesCallbacks.size > 0) {
+          if (user && relatedSubSubscribersCount > 0 && relatedSubActive) {
             setupFirestoreSub();
           }
         });
@@ -1289,11 +1478,15 @@ export const catalogService = {
     };
     window.addEventListener('erp_related_codes_changed', handler);
     return () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
       window.removeEventListener('erp_related_codes_changed', handler);
+      relatedSubSubscribersCount = Math.max(0, relatedSubSubscribersCount - 1);
       if (typeof onUpdate === 'function') {
         relatedCodesCallbacks.delete(onUpdate);
       }
-      if (relatedCodesCallbacks.size === 0) {
+      if (relatedSubSubscribersCount === 0) {
+        relatedSubActive = false;
         if (typeof globalRelatedCodesUnsub === 'function') {
           globalRelatedCodesUnsub();
           globalRelatedCodesUnsub = null;

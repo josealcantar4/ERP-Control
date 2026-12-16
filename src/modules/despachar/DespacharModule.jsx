@@ -76,14 +76,38 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
   const [historyLimit, setHistoryLimit] = useState(15);
   const [isLoadingMoreHistory, setIsLoadingMoreHistory] = useState(false);
   const [isHistorialInitialLoading, setIsHistorialInitialLoading] = useState(false);
+  const [hasLoadedCloudHistory, setHasLoadedCloudHistory] = useState(() => transferService.isRecentHistoryLoaded());
   const [usersList, setUsersList] = useState([]);
 
   useEffect(() => {
+    const handleHistoryLoaded = (e) => {
+      setHasLoadedCloudHistory(Boolean(e?.detail?.loaded ?? transferService.isRecentHistoryLoaded()));
+    };
+    window.addEventListener('erp_solicitudes_history_loaded', handleHistoryLoaded);
+    return () => window.removeEventListener('erp_solicitudes_history_loaded', handleHistoryLoaded);
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'historial' || hasLoadedCloudHistory) return;
+    const handleOnline = () => {
+      transferService.ensureRecentSolicitudesLoaded().then(() => {
+        setHasLoadedCloudHistory(transferService.isRecentHistoryLoaded());
+      }).catch(() => {});
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [activeTab, hasLoadedCloudHistory]);
+
+  useEffect(() => {
+    const unsubClean = catalogService.subscribeCleanCatalog();
+    const unsubRelated = catalogService.subscribeRelatedCodes();
     const unsub = userService.subscribeUsers((list) => {
       setUsersList(list);
     });
     return () => {
       if (typeof unsub === 'function') unsub();
+      if (typeof unsubClean === 'function') unsubClean();
+      if (typeof unsubRelated === 'function') unsubRelated();
     };
   }, []);
   const sentinelRef = useRef(null);
@@ -94,7 +118,14 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
     if (newTab === 'historial') {
       setIsHistorialInitialLoading(true);
       setHistoryLimit(15);
-      setTimeout(() => setIsHistorialInitialLoading(false), 220);
+      const minAnim = new Promise(resolve => setTimeout(resolve, 220));
+      const loadHistoryPromise = transferService.isRecentHistoryLoaded()
+        ? Promise.resolve()
+        : transferService.ensureRecentSolicitudesLoaded().catch(() => {});
+      Promise.all([minAnim, loadHistoryPromise]).then(() => {
+        setHasLoadedCloudHistory(transferService.isRecentHistoryLoaded());
+        setIsHistorialInitialLoading(false);
+      });
     }
     transitionView(() => {
       setActiveTab(newTab);
@@ -1259,7 +1290,7 @@ export const DespacharModule = React.memo(function DespacharModule({ currentUser
                 }`}
               >
                 <History className="w-3.5 h-3.5" />
-                <span>Historial ({completedSolicitudes.length})</span>
+                <span>{hasLoadedCloudHistory ? `Historial (${completedSolicitudes.length})` : 'Historial'}</span>
               </button>
             </div>
           )}

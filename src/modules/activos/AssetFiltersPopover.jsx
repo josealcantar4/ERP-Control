@@ -225,6 +225,7 @@ export function AssetFiltersPopover({
                 className="w-full bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs text-slate-800 dark:text-slate-100"
               >
                 <option value="">Todas</option>
+                <option value="__general__">General / Toda la sede</option>
                 {areasOptions.map(aName => (
                   <option key={aName} value={aName}>{aName}</option>
                 ))}
@@ -239,6 +240,7 @@ export function AssetFiltersPopover({
                 className="w-full bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-xs text-slate-800 dark:text-slate-100"
               >
                 <option value="">Todas</option>
+                <option value="__none__">Sin sub-área</option>
                 {subareasOptions.map(sb => (
                   <option key={sb.id} value={sb.nombre}>
                     {filterArea ? sb.nombre : `${sb.nombre} (${sb.area || 'General'})`}

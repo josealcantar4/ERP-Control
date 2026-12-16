@@ -12,13 +12,19 @@ import {
   FileText,
   Loader2,
   Search,
-  Edit3
+  Edit3,
+  X
 } from 'lucide-react';
 import { inventarioService } from './inventarioService';
-import { consolidateInventory } from './inventarioConsolidation';
+import {
+  consolidateInventory,
+  computeTimingMetrics,
+  formatDurationMs,
+  formatAvgSeconds
+} from './inventarioConsolidation';
 import { exportInventarioExcel, exportInventarioPdf } from './inventarioExportUtils';
-import { formatExistencia } from './posExcelParser';
-import { ModalDialog, playSuccessSound } from '../../shared';
+import { buildScopeLettersMap, formatExistencia } from './posExcelParser';
+import { FloatingInput, ModalDialog, playSuccessSound, transitionView } from '../../shared';
 
 export function InventarioClosingPanel({
   sessionDoc,
@@ -26,6 +32,7 @@ export function InventarioClosingPanel({
   currentUser,
   closedModeOnly = false,
   onBackToLobby,
+  onExitToHistory,
   onClosedDone
 }) {
   const codigoSesion = sessionDoc?.codigoSesion || '';
@@ -103,10 +110,29 @@ export function InventarioClosingPanel({
   }, [closedReport, hydratedCatalog, blockCountsList, manualAdjustments]);
 
   const activeData = closedReport
-    ? { meta: closedReport.meta, kpis: closedReport.meta.kpis, resumenDepartamentos: closedReport.meta.resumenDepartamentos, inconsistencias: closedReport.inconsistencias }
+    ? {
+        meta: closedReport.meta,
+        kpis: closedReport.meta.kpis,
+        resumenDepartamentos: closedReport.meta.resumenDepartamentos,
+        inconsistencias: closedReport.inconsistencias
+      }
     : { meta: null, ...(liveConsolidation || { kpis: {}, resumenDepartamentos: [], inconsistencias: [] }) };
 
   const isClosed = Boolean(closedReport || sessionDoc?.estado === 'cerrada');
+
+  const timingData = useMemo(() => {
+    if (activeData.meta?.tiempos && Array.isArray(activeData.meta?.resumenBloques)) {
+      return {
+        tiempos: activeData.meta.tiempos,
+        resumenBloques: activeData.meta.resumenBloques
+      };
+    }
+    return computeTimingMetrics({
+      sessionDoc,
+      consolidation: { kpis: activeData.kpis },
+      closedAtIso: activeData.meta?.cerradoEn || sessionDoc?.cerradoEn || ''
+    });
+  }, [activeData.meta, activeData.kpis, sessionDoc]);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -174,6 +200,8 @@ export function InventarioClosingPanel({
           cerradoEn: new Date().toISOString(),
           cerradoPor: currentUser?.nombre || currentUser?.username,
           kpis: activeData.kpis,
+          tiempos: timingData.tiempos,
+          resumenBloques: timingData.resumenBloques,
           resumenDepartamentos: activeData.resumenDepartamentos
         },
         inconsistencias: activeData.inconsistencias
@@ -214,7 +242,16 @@ export function InventarioClosingPanel({
       <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200/80 dark:border-slate-800 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            {!closedModeOnly && (
+            {isClosed ? (
+              <button
+                type="button"
+                onClick={onExitToHistory || onBackToLobby}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 mb-1 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Salir al historial</span>
+              </button>
+            ) : (
               <button
                 type="button"
                 onClick={onBackToLobby}
@@ -230,6 +267,20 @@ export function InventarioClosingPanel({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {sessionDoc?.sucursal} • Suma global de todos los bloques y escaneos fuera de bloque antes de comparar.
             </p>
+            {(() => {
+              const inc = activeData?.departamentosIncluidos || sessionDoc?.departamentosIncluidos || [];
+              const exc = activeData?.departamentosExcluidos || sessionDoc?.departamentosExcluidos || [];
+              const tot = activeData?.departamentosTotalPos || sessionDoc?.departamentosTotalPos || inc.length;
+              const lettersMap = activeData?.alcanceLetras || sessionDoc?.alcanceLetras || buildScopeLettersMap(sessionDoc?.bloques);
+              const hasLetters = Object.keys(lettersMap).length > 0;
+              if ((!Array.isArray(exc) || exc.length === 0) && !hasLetters) return null;
+              const formattedInc = inc.map(d => (lettersMap[d] ? `${d} (${lettersMap[d]})` : d));
+              return (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Alcance: <strong>{inc.length}</strong> de {tot} departamentos incluidos ({formattedInc.join(', ')})
+                </p>
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -301,23 +352,60 @@ export function InventarioClosingPanel({
             <span className="text-lg font-extrabold font-mono text-slate-900 dark:text-white">{formatExistencia(k.diferenciaNeta ?? 0)}</span>
           </div>
         </div>
+
+        {/* Métricas de tiempo del conteo */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <div className="p-2.5 rounded-2xl bg-slate-50/70 dark:bg-slate-800/35">
+            <span className="text-[10px] text-slate-400 font-semibold uppercase block">Inicio (1er escaneo)</span>
+            <span className="text-xs font-bold font-mono text-slate-800 dark:text-slate-100">
+              {timingData.tiempos.primerEscaneoEn
+                ? new Date(timingData.tiempos.primerEscaneoEn).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' })
+                : '-'}
+            </span>
+          </div>
+          <div className="p-2.5 rounded-2xl bg-slate-50/70 dark:bg-slate-800/35">
+            <span className="text-[10px] text-slate-400 font-semibold uppercase block">Duración total</span>
+            <span className="text-xs font-extrabold font-mono text-slate-900 dark:text-white">
+              {formatDurationMs(timingData.tiempos.duracionSesionMs)}
+            </span>
+          </div>
+          <div className="p-2.5 rounded-2xl bg-slate-50/70 dark:bg-slate-800/35">
+            <span className="text-[10px] text-slate-400 font-semibold uppercase block">Tiempo bloques</span>
+            <span className="text-xs font-extrabold font-mono text-slate-900 dark:text-white">
+              {formatDurationMs(timingData.tiempos.tiempoAcumuladoMs)}
+            </span>
+          </div>
+          <div className="p-2.5 rounded-2xl bg-slate-50/70 dark:bg-slate-800/35">
+            <span className="text-[10px] text-slate-400 font-semibold uppercase block">Promedio / producto</span>
+            <span className="text-xs font-extrabold font-mono text-blue-600 dark:text-blue-400">
+              {formatAvgSeconds(timingData.tiempos.promedioSegPorProducto)}
+            </span>
+          </div>
+        </div>
       </div>
 
       {/* Pestañas + buscador */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div className="bg-slate-200/80 dark:bg-slate-800 p-1 rounded-full flex flex-wrap text-xs font-medium">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="bg-slate-200/80 dark:!bg-slate-950/80 p-1 rounded-full flex items-center flex-nowrap overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-w-full text-xs font-medium border border-transparent dark:border-slate-700/80 shadow-xs self-start sm:self-auto">
           {[
             { id: 'inconsistencias', label: `Diferencias (${(k.faltantesCount ?? 0) + (k.sobrantesCount ?? 0)})` },
             { id: 'no_escaneados', label: `No escaneados (${k.noEscaneadosCount ?? 0})` },
             { id: 'negativos', label: `Exist ≤ 0 (${(k.sobrantesCeroCount ?? 0) + (k.negativosPosCount ?? 0)})` },
-            { id: 'departamentos', label: 'Por departamento' }
-          ].map(t => (
+            { id: 'departamentos', label: 'Por departamento' },
+            { id: 'bloques', label: 'Tiempos por bloque' }
+          ].map((t, idx, arr) => (
             <button
               key={t.id}
               type="button"
-              onClick={() => setTab(t.id)}
-              className={`px-3 py-1 rounded-full cursor-pointer transition-all ${
-                tab === t.id ? 'bg-white text-slate-900 shadow-sm font-semibold' : 'text-slate-600 dark:text-slate-300'
+              onClick={() => {
+                if (t.id === tab) return;
+                const prevIdx = arr.findIndex(item => item.id === tab);
+                transitionView(() => setTab(t.id), { direction: idx >= prevIdx ? 'forward' : 'back' });
+              }}
+              className={`px-3 py-1.5 rounded-full cursor-pointer transition-all whitespace-nowrap shrink-0 ${
+                tab === t.id
+                  ? 'bg-white text-slate-900 shadow-sm font-semibold dark:!bg-slate-800 dark:text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               {t.label}
@@ -325,21 +413,66 @@ export function InventarioClosingPanel({
           ))}
         </div>
 
-        {tab !== 'departamentos' && (
-          <div className="relative sm:w-64">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar EAN o descripción..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-            />
-          </div>
+        {tab !== 'departamentos' && tab !== 'bloques' && (
+          <FloatingInput
+            label="Buscar EAN o descripción"
+            placeholder="Escribe código o producto..."
+            icon={Search}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            containerClassName="sm:w-72 shrink-0"
+            endAdornment={search ? (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                aria-label="Limpiar búsqueda"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            ) : null}
+          />
         )}
       </div>
 
-      {tab === 'departamentos' ? (
+      {tab === 'bloques' ? (
+        <div className="bg-white dark:bg-slate-900 rounded-3xl p-4 border border-slate-200/80 dark:border-slate-800 overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="text-[11px] text-slate-400 uppercase border-b border-slate-100 dark:border-slate-800">
+              <tr>
+                <th className="py-2 pr-3">Bloque</th>
+                <th className="py-2 px-2">Responsable</th>
+                <th className="py-2 px-2">Inicio</th>
+                <th className="py-2 px-2">Fin</th>
+                <th className="py-2 px-2 text-right">Duración</th>
+                <th className="py-2 px-2 text-right">Escaneados</th>
+                <th className="py-2 pl-2 text-right">Prom. / Prod.</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {(timingData.resumenBloques || []).map(b => (
+                <tr key={b.id}>
+                  <td className="py-2 pr-3 font-semibold text-slate-900 dark:text-white">{b.label}</td>
+                  <td className="py-2 px-2 text-slate-600 dark:text-slate-300">{b.responsable}</td>
+                  <td className="py-2 px-2 font-mono text-[11px] text-slate-500">
+                    {b.primerEscaneoEn ? new Date(b.primerEscaneoEn).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' }) : '-'}
+                  </td>
+                  <td className="py-2 px-2 font-mono text-[11px] text-slate-500">
+                    {b.finEn ? new Date(b.finEn).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short' }) : '-'}
+                  </td>
+                  <td className="py-2 px-2 text-right font-mono font-semibold text-slate-800 dark:text-slate-100">
+                    {formatDurationMs(b.duracionMs)}
+                  </td>
+                  <td className="py-2 px-2 text-right font-mono">{b.escaneados}</td>
+                  <td className="py-2 pl-2 text-right font-mono font-bold text-blue-600 dark:text-blue-400">
+                    {formatAvgSeconds(b.promedioSegPorProducto)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : tab === 'departamentos' ? (
         <div className="bg-white dark:bg-slate-900 rounded-3xl p-4 border border-slate-200/80 dark:border-slate-800 overflow-x-auto">
           <table className="w-full text-xs text-left">
             <thead className="text-[11px] text-slate-400 uppercase border-b border-slate-100 dark:border-slate-800">
@@ -431,14 +564,15 @@ export function InventarioClosingPanel({
             <p className="text-xs text-slate-500">
               {editingItem.descripcion} (<span className="font-mono">{editingItem.ean}</span>) • POS: {formatExistencia(editingItem.existenciaPos)}
             </p>
-            <input
+            <FloatingInput
+              label="Cantidad contada final"
               type="number"
               step="any"
               min="0"
               autoFocus
               value={editQtyInput}
               onChange={(e) => setEditQtyInput(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono font-bold text-slate-900 dark:text-white"
+              className="text-sm font-mono font-bold"
             />
             <div className="flex gap-2 pt-1">
               <button

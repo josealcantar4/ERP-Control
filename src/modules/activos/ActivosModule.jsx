@@ -31,10 +31,11 @@ import {
   isAssetAdmin,
   canUserAccessActivos,
   canUserManageAsset,
+  getAreasForAssetSede,
+  matchesAssetFilters,
   normalizeAssetStr
 } from './activosService';
 import { organizationService } from '../usuarios/organizationService';
-import { exportActivosExcel, exportActivosPdf } from './activosExportUtils';
 import { AssetFormModal } from './AssetFormModal';
 import { AssetLocationModal } from './AssetLocationModal';
 import { AssetTagsModal } from './AssetTagsModal';
@@ -45,7 +46,8 @@ import { AssetPlantillasModal } from './AssetPlantillasModal';
 import { AssetDetailModal } from './AssetDetailModal';
 import { AssetBarcodeScannerModal } from './AssetBarcodeScannerModal';
 import { AssetFiltersPopover } from './AssetFiltersPopover';
-import { MarqueeSearchInput, playSuccessSound, transitionView } from '../../shared';
+import { AssetExportModal } from './AssetExportModal';
+import { MarqueeSearchInput, transitionView } from '../../shared';
 import { ModalDialog } from '../../shared/ModalDialog';
 
 function formatShortDate(iso) {
@@ -55,63 +57,6 @@ function formatShortDate(iso) {
   } catch {
     return '-';
   }
-}
-
-function matchesBienFilters(b, {
-  effectiveFilterSede,
-  filterArea,
-  filterSubarea,
-  filterEtiqueta,
-  filterEstado,
-  filterCondicion,
-  searchQuery
-}) {
-  if (effectiveFilterSede && normalizeAssetStr(b.sede) !== normalizeAssetStr(effectiveFilterSede)) return false;
-  if (filterArea && normalizeAssetStr(b.area) !== normalizeAssetStr(filterArea)) return false;
-  if (filterSubarea && normalizeAssetStr(b.subarea) !== normalizeAssetStr(filterSubarea)) return false;
-  if (filterEtiqueta && normalizeAssetStr(b.etiquetaNombre) !== normalizeAssetStr(filterEtiqueta)) return false;
-
-  if (filterEstado === 'En buen estado') {
-    if (b.estado !== 'En buen estado' || Number(b.cantidadActiva ?? 0) === 0) return false;
-  } else if (filterEstado === 'Dado de baja') {
-    if (b.estado !== 'Dado de baja' && Number(b.cantidadBaja ?? 0) === 0) return false;
-  } else if (filterEstado === 'parciales') {
-    if (!(Number(b.cantidadActiva ?? 0) > 0 && Number(b.cantidadBaja ?? 0) > 0)) return false;
-  }
-
-  if (filterCondicion !== 'todas' && b.condicionUso !== filterCondicion) return false;
-
-  const q = String(searchQuery || '').trim().toLowerCase();
-  if (q) {
-    const hay = [
-      b.codigoInventario,
-      b.nombre,
-      b.etiquetaNombre,
-      b.sede,
-      b.area,
-      b.subarea,
-      b.marca,
-      b.modelo,
-      b.numeroSerie,
-      b.observaciones,
-      ...(Array.isArray(b.componentes)
-        ? b.componentes.flatMap(c => [c.nombre, c.marca, c.modelo, c.numeroSerie, c.codigoComponente, c.observaciones])
-        : []),
-      ...(Array.isArray(b.unidadesDetalle)
-        ? b.unidadesDetalle.flatMap(u =>
-            Array.isArray(u?.componentes)
-              ? u.componentes.flatMap(c => [c.nombre, c.marca, c.modelo, c.numeroSerie, c.codigoComponente, c.observaciones])
-              : []
-          )
-        : [])
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-    if (!hay.includes(q)) return false;
-  }
-
-  return true;
 }
 
 export const ActivosModule = React.memo(function ActivosModule({ currentUser, onBack }) {
@@ -157,7 +102,7 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
   const [bajaTarget, setBajaTarget] = useState(null);
   const [labelsTarget, setLabelsTarget] = useState(null);
   const [detailState, setDetailState] = useState({ asset: null, scanHint: null, scanMatch: null });
-  const [isExporting, setIsExporting] = useState(false);
+  const [exportModalState, setExportModalState] = useState({ isOpen: false, format: 'excel' });
   const [pendingSyncCount, setPendingSyncCount] = useState(() => activosService.getPendingSyncCount());
 
   const handleSwitchTab = (newTab) => {
@@ -216,19 +161,13 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
   const effectiveFilterSede = isAdmin ? filterSede : currentUserSede;
 
   const filterAreasOptions = useMemo(() => {
-    const sedeMatch = sedesList.find(s => normalizeAssetStr(s.nombre) === normalizeAssetStr(effectiveFilterSede));
-    if (sedeMatch && Array.isArray(sedeMatch.areas) && sedeMatch.areas.length > 0) {
-      return sedeMatch.areas.map(ref => {
-        const found = areasList.find(a => a.id === ref || normalizeAssetStr(a.nombre) === normalizeAssetStr(ref));
-        return found ? found.nombre : ref;
-      });
-    }
-    return areasList.map(a => a.nombre);
+    return getAreasForAssetSede(effectiveFilterSede, sedesList, areasList);
   }, [effectiveFilterSede, sedesList, areasList]);
 
   const filterSubareasOptions = useMemo(() => {
     return subareas.filter(sb => {
       if (effectiveFilterSede && normalizeAssetStr(sb.sede) !== normalizeAssetStr(effectiveFilterSede)) return false;
+      if (filterArea === '__general__') return normalizeAssetStr(sb.area) === '';
       if (filterArea && normalizeAssetStr(sb.area) !== normalizeAssetStr(filterArea)) return false;
       return true;
     });
@@ -236,14 +175,14 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
 
   const filteredBienes = useMemo(() => {
     return bienes.filter((b) =>
-      matchesBienFilters(b, {
-        effectiveFilterSede,
-        filterArea,
-        filterSubarea,
-        filterEtiqueta,
-        filterEstado,
-        filterCondicion,
-        searchQuery
+      matchesAssetFilters(b, {
+        sede: effectiveFilterSede,
+        area: filterArea,
+        subarea: filterSubarea,
+        etiqueta: filterEtiqueta,
+        estado: filterEstado,
+        condicion: filterCondicion,
+        search: searchQuery
       })
     );
   }, [bienes, effectiveFilterSede, filterArea, filterSubarea, filterEtiqueta, filterEstado, filterCondicion, searchQuery]);
@@ -306,11 +245,11 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
   };
 
   const handleLoadAllBienes = async () => {
-    if (isLoadingMore) return;
+    if (isLoadingMore) return bienes;
     if (!hasMoreRemote) {
       setVisibleInventoryLimit(Math.max(filteredBienes.length, ACTIVOS_INITIAL_PAGE_SIZE));
       setVisibleHistoryLimit(Math.max(allBajasHistory.length, ACTIVOS_INITIAL_PAGE_SIZE));
-      return;
+      return bienes;
     }
     setIsLoadingMore(true);
     try {
@@ -318,6 +257,7 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
       setBienes(all);
       setVisibleInventoryLimit(Math.max(all.length, ACTIVOS_INITIAL_PAGE_SIZE));
       setVisibleHistoryLimit((prev) => Math.max(prev, all.length));
+      return all;
     } finally {
       setIsLoadingMore(false);
     }
@@ -357,96 +297,8 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
     setFilterCondicion('todas');
   };
 
-  const handleExportPdf = async () => {
-    if (isExporting || (filteredBienes.length === 0 && !hasMoreRemote)) return;
-    setIsExporting(true);
-    try {
-      let listToExport = filteredBienes;
-      if (hasMoreRemote) {
-        const allBienes = await activosService.loadAllRemainingBienes(currentUserRef.current);
-        setBienes(allBienes);
-        listToExport = allBienes.filter((b) =>
-          matchesBienFilters(b, {
-            effectiveFilterSede,
-            filterArea,
-            filterSubarea,
-            filterEtiqueta,
-            filterEstado,
-            filterCondicion,
-            searchQuery
-          })
-        );
-      }
-      if (listToExport.length === 0) return;
-      await exportActivosPdf(listToExport, {
-        sede: effectiveFilterSede,
-        area: filterArea,
-        subarea: filterSubarea,
-        etiqueta: filterEtiqueta,
-        estado: filterEstado,
-        condicion: filterCondicion,
-        search: searchQuery.trim()
-      });
-      playSuccessSound();
-    } catch (err) {
-      setDialog({
-        isOpen: true,
-        type: 'alert',
-        variant: 'danger',
-        title: 'Error al exportar PDF',
-        message: err.message || 'No se pudo generar el reporte PDF.',
-        confirmText: 'Entendido',
-        onConfirm: closeDialog
-      });
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  const handleExportExcel = async () => {
-    if (isExporting || (filteredBienes.length === 0 && !hasMoreRemote)) return;
-    setIsExporting(true);
-    try {
-      let listToExport = filteredBienes;
-      if (hasMoreRemote) {
-        const allBienes = await activosService.loadAllRemainingBienes(currentUserRef.current);
-        setBienes(allBienes);
-        listToExport = allBienes.filter((b) =>
-          matchesBienFilters(b, {
-            effectiveFilterSede,
-            filterArea,
-            filterSubarea,
-            filterEtiqueta,
-            filterEstado,
-            filterCondicion,
-            searchQuery
-          })
-        );
-      }
-      if (listToExport.length === 0) return;
-      await exportActivosExcel(listToExport, {
-        sede: effectiveFilterSede,
-        area: filterArea,
-        subarea: filterSubarea,
-        etiqueta: filterEtiqueta,
-        estado: filterEstado,
-        condicion: filterCondicion,
-        search: searchQuery.trim()
-      });
-      playSuccessSound();
-    } catch (err) {
-      setDialog({
-        isOpen: true,
-        type: 'alert',
-        variant: 'danger',
-        title: 'Error al exportar Excel',
-        message: err.message || 'No se pudo generar el archivo Excel.',
-        confirmText: 'Entendido',
-        onConfirm: closeDialog
-      });
-    } finally {
-      setIsExporting(false);
-    }
+  const handleOpenExport = (format = 'excel') => {
+    setExportModalState({ isOpen: true, format });
   };
 
   if (!hasAccess) {
@@ -660,8 +512,8 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleExportPdf}
-                disabled={isExporting || (filteredBienes.length === 0 && !hasMoreRemote)}
+                onClick={() => handleOpenExport('pdf')}
+                disabled={bienes.length === 0 && !hasMoreRemote}
                 className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
               >
                 <FileText className="w-3.5 h-3.5 text-slate-500" />
@@ -669,8 +521,8 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
               </button>
               <button
                 type="button"
-                onClick={handleExportExcel}
-                disabled={isExporting || (filteredBienes.length === 0 && !hasMoreRemote)}
+                onClick={() => handleOpenExport('excel')}
+                disabled={bienes.length === 0 && !hasMoreRemote}
                 className="px-3 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
@@ -1127,6 +979,41 @@ export const ActivosModule = React.memo(function ActivosModule({ currentUser, on
         setFilterCondicion={setFilterCondicion}
         activeCount={activeFiltersCount}
         onReset={handleResetFilters}
+      />
+
+      <AssetExportModal
+        isOpen={exportModalState.isOpen}
+        onClose={() => setExportModalState(prev => ({ ...prev, isOpen: false }))}
+        initialFormat={exportModalState.format}
+        isAdmin={isAdmin}
+        currentUserSede={currentUserSede}
+        sedesList={sedesList}
+        areasList={areasList}
+        subareas={subareas}
+        etiquetas={etiquetas}
+        bienes={bienes}
+        hasMoreRemote={hasMoreRemote}
+        onLoadAllBienes={handleLoadAllBienes}
+        initialFilters={{
+          sede: effectiveFilterSede,
+          area: filterArea,
+          subarea: filterSubarea,
+          etiqueta: filterEtiqueta,
+          estado: filterEstado,
+          condicion: filterCondicion,
+          search: searchQuery
+        }}
+        onError={(msg, fmt) => {
+          setDialog({
+            isOpen: true,
+            type: 'alert',
+            variant: 'danger',
+            title: fmt === 'pdf' ? 'Error al exportar PDF' : 'Error al exportar Excel',
+            message: msg,
+            confirmText: 'Entendido',
+            onConfirm: closeDialog
+          });
+        }}
       />
 
       <ModalDialog

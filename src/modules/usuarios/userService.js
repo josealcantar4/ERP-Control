@@ -28,12 +28,85 @@ import {
 import { userPreferencesService } from '../../shared/userPreferencesService';
 
 const CURRENT_USER_KEY = 'erp_current_user';
+const USERS_CACHE_KEY = 'erp_control_users_cache';
+const USERS_CACHE_TS_KEY = 'erp_control_users_cache_ts';
+const DIRECTORY_CACHE_TTL_MS = 8 * 60 * 60 * 1000;
 
 let adminInitDone = false;
 let adminInitPromise = null;
 let cachedUsersList = null;
 const usersCallbacks = new Set();
 let globalUsersUnsub = null;
+let realtimeUsersSubscribersCount = 0;
+let usersFetchPromise = null;
+
+function readUsersCache() {
+  try {
+    const raw = localStorage.getItem(USERS_CACHE_KEY);
+    if (!raw) return { list: null, isFresh: false };
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return { list: null, isFresh: false };
+    const ts = Number(localStorage.getItem(USERS_CACHE_TS_KEY) || 0);
+    const isFresh = ts > 0 && (Date.now() - ts) < DIRECTORY_CACHE_TTL_MS;
+    return { list, isFresh };
+  } catch {
+    return { list: null, isFresh: false };
+  }
+}
+
+function toPublicUserRecord(u) {
+  if (!u) return null;
+  const userRoles = u.roles || u.rol || ['solicitar'];
+  return {
+    id: u.id,
+    username: u.username || u.id,
+    virtualEmail: u.virtualEmail || deriveVirtualEmail(u.username || u.id),
+    nombre: u.nombre || u.username || u.id,
+    sede: u.sede || 'Sin sede',
+    sedeId: u.sedeId || '',
+    area: u.area || 'Sin área',
+    areaId: u.areaId || '',
+    roles: Array.isArray(userRoles) ? userRoles : [userRoles],
+    excluirDestinatario: Boolean(u.excluirDestinatario)
+  };
+}
+
+function saveUsersCache(list) {
+  if (!Array.isArray(list)) return;
+  const sanitized = list.map(toPublicUserRecord).filter(Boolean);
+  cachedUsersList = sanitized;
+  try {
+    localStorage.setItem(USERS_CACHE_KEY, JSON.stringify(sanitized));
+    localStorage.setItem(USERS_CACHE_TS_KEY, String(Date.now()));
+  } catch (_) {}
+}
+
+function emitUsersList(list) {
+  usersCallbacks.forEach((cb) => {
+    try {
+      cb(list);
+    } catch (_) {}
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('erp_users_refreshed', { detail: list }));
+  }
+}
+
+async function fetchUsersListFromFirestore() {
+  if (usersFetchPromise) return usersFetchPromise;
+  usersFetchPromise = (async () => {
+    try {
+      const snap = await getDocs(collection(db, 'usuarios'));
+      const list = snap.docs.map(mapUserDoc);
+      saveUsersCache(list);
+      emitUsersList(list);
+      return list;
+    } finally {
+      usersFetchPromise = null;
+    }
+  })();
+  return usersFetchPromise;
+}
 
 function mapUserDoc(d) {
   const data = d.data();
@@ -166,49 +239,72 @@ export const userService = {
     return adminInitPromise;
   },
 
-  subscribeUsers(onUpdate) {
+  subscribeUsers(onUpdate, options = {}) {
+    const realtime = Boolean(options?.realtime);
+    let unsubscribed = false;
+
     if (onUpdate && typeof onUpdate === 'function') {
       usersCallbacks.add(onUpdate);
       if (cachedUsersList) {
         onUpdate(cachedUsersList);
+      } else {
+        const { list } = readUsersCache();
+        if (list) {
+          cachedUsersList = list;
+          onUpdate(list);
+        }
       }
     }
 
-    if (!globalUsersUnsub) {
-      const q = query(collection(db, 'usuarios'));
-      globalUsersUnsub = onSnapshot(
-        q,
-        (snap) => {
-          const list = snap.docs.map(mapUserDoc);
-          cachedUsersList = list;
-          usersCallbacks.forEach(cb => cb(list));
-        },
-        (err) => {
-          console.error('Error leyendo usuarios de Firebase:', err);
-        }
-      );
+    if (realtime) {
+      realtimeUsersSubscribersCount += 1;
+      if (!globalUsersUnsub) {
+        const q = query(collection(db, 'usuarios'));
+        globalUsersUnsub = onSnapshot(
+          q,
+          (snap) => {
+            const list = snap.docs.map(mapUserDoc);
+            saveUsersCache(list);
+            emitUsersList(list);
+          },
+          (err) => {
+            console.error('Error leyendo usuarios de Firebase:', err);
+          }
+        );
+      }
+    } else {
+      const { list, isFresh } = readUsersCache();
+      if (!isFresh && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        fetchUsersListFromFirestore().catch((err) => {
+          console.warn('Error cargando caché de usuarios:', err);
+          if (list && onUpdate && usersCallbacks.has(onUpdate)) {
+            onUpdate(list);
+          }
+        });
+      }
     }
 
     return () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
       if (onUpdate) usersCallbacks.delete(onUpdate);
-      if (usersCallbacks.size === 0 && globalUsersUnsub) {
-        globalUsersUnsub();
-        globalUsersUnsub = null;
+      if (realtime) {
+        realtimeUsersSubscribersCount = Math.max(0, realtimeUsersSubscribersCount - 1);
+        if (realtimeUsersSubscribersCount === 0 && globalUsersUnsub) {
+          globalUsersUnsub();
+          globalUsersUnsub = null;
+        }
       }
     };
   },
 
   async refreshUsers() {
     try {
-      const snap = await getDocs(collection(db, 'usuarios'));
-      const list = snap.docs.map(mapUserDoc);
-      cachedUsersList = list;
-      usersCallbacks.forEach(cb => cb(list));
-      window.dispatchEvent(new CustomEvent('erp_users_refreshed', { detail: list }));
-      return list;
+      return await fetchUsersListFromFirestore();
     } catch (err) {
       console.warn('Error al verificar usuarios en Firebase:', err);
-      return [];
+      const { list } = readUsersCache();
+      return cachedUsersList || list || [];
     }
   },
 
@@ -418,6 +514,10 @@ export const userService = {
     };
 
     await setDoc(newDocRef, newUser);
+    const currentCached = cachedUsersList || readUsersCache().list || [];
+    const nextList = [...currentCached.filter(u => u.id !== newUserId), toPublicUserRecord(newUser)];
+    saveUsersCache(nextList);
+    emitUsersList(nextList);
     return newUser;
   },
 
@@ -532,6 +632,19 @@ export const userService = {
 
     await setDoc(docRef, updated, { merge: true });
 
+    const mergedUserRecord = toPublicUserRecord({ ...existing, ...updated, id: docRef.id });
+    const currentCached = cachedUsersList || readUsersCache().list || [];
+    if (currentCached.length > 0) {
+      const idx = currentCached.findIndex(u => u.id === docRef.id);
+      const nextList = idx >= 0
+        ? currentCached.map(u => (u.id === docRef.id ? mergedUserRecord : u))
+        : [...currentCached, mergedUserRecord];
+      saveUsersCache(nextList);
+      emitUsersList(nextList);
+    } else {
+      localStorage.removeItem(USERS_CACHE_TS_KEY);
+    }
+
     const active = this.getCurrentUser();
     if (active && (
       (active.id && active.id === docRef.id) ||
@@ -595,6 +708,14 @@ export const userService = {
     }
 
     await deleteDoc(docRef);
+    const currentCached = cachedUsersList || readUsersCache().list || [];
+    if (currentCached.length > 0) {
+      const nextList = currentCached.filter(u => u.id !== docRef.id);
+      saveUsersCache(nextList);
+      emitUsersList(nextList);
+    } else {
+      localStorage.removeItem(USERS_CACHE_TS_KEY);
+    }
     return true;
   },
 
@@ -674,31 +795,33 @@ export const userService = {
   },
 
   async getMatrizDestinatarios(options = {}) {
-    if (!options?.forceServer && Array.isArray(cachedUsersList) && cachedUsersList.length > 0) {
-      return cachedUsersList.filter(u => {
-        const roles = u.roles || u.rol || [];
-        const hasDespacharRole = roles.includes('despachar');
-        const isAdministrativoArea = String(u.area || '').trim().toLowerCase() === 'administrativo';
-        const isExcluded = Boolean(u.excluirDestinatario);
-        return hasDespacharRole && !isAdministrativoArea && !isExcluded;
-      });
+    const filterDestinatarios = (list = []) => list.filter(u => {
+      const roles = u.roles || u.rol || [];
+      const hasDespacharRole = roles.includes('despachar');
+      const isAdministrativoArea = String(u.area || '').trim().toLowerCase() === 'administrativo';
+      const isExcluded = Boolean(u.excluirDestinatario);
+      return hasDespacharRole && !isAdministrativoArea && !isExcluded;
+    });
+
+    if (!options?.forceServer) {
+      if (Array.isArray(cachedUsersList) && cachedUsersList.length > 0) {
+        return filterDestinatarios(cachedUsersList);
+      }
+      const { list, isFresh } = readUsersCache();
+      if (Array.isArray(list) && list.length > 0 && (isFresh || (typeof navigator !== 'undefined' && navigator.onLine === false))) {
+        cachedUsersList = list;
+        return filterDestinatarios(list);
+      }
     }
     try {
-      const snap = await getDocs(collection(db, 'usuarios'));
-      if (!snap.empty) {
-        const mapped = snap.docs.map(mapUserDoc);
-        cachedUsersList = mapped;
-        return mapped.filter(u => {
-          const roles = u.roles || u.rol || [];
-          const hasDespacharRole = roles.includes('despachar');
-          const isAdministrativoArea = String(u.area || '').trim().toLowerCase() === 'administrativo';
-          const isExcluded = Boolean(u.excluirDestinatario);
-          return hasDespacharRole && !isAdministrativoArea && !isExcluded;
-        });
+      const mapped = await fetchUsersListFromFirestore();
+      if (Array.isArray(mapped) && mapped.length > 0) {
+        return filterDestinatarios(mapped);
       }
     } catch (e) {
       console.warn('Error al obtener destinatarios de Firebase:', e);
     }
-    return [];
+    const { list: staleList } = readUsersCache();
+    return filterDestinatarios(cachedUsersList || staleList || []);
   }
 };

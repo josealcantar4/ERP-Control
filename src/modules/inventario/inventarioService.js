@@ -7,13 +7,18 @@
  */
 
 import {
+  collection,
   doc,
   getDoc,
+  getDocs,
   setDoc,
   updateDoc,
   deleteDoc,
   onSnapshot,
   runTransaction,
+  query,
+  where,
+  limit,
   Bytes
 } from 'firebase/firestore';
 import { db, auth } from '../../config/firebase';
@@ -25,9 +30,81 @@ import {
   CHUNK_MAX_BYTES
 } from './inventarioCompression';
 import { inventarioStorage } from './inventarioStorage';
-import { buildCompactInventoryPayload, hydrateInventoryPayload } from './posExcelParser';
+import {
+  buildCompactInventoryPayload,
+  buildScopeLettersMap,
+  hydrateInventoryPayload
+} from './posExcelParser';
+import { computeTimingMetrics } from './inventarioConsolidation';
 
 const ACTIVE_SESSION_KEY = 'erp_inv_fisico_active_session';
+const HOST_HISTORY_KEY_PREFIX = 'erp_inv_fisico_host_history_';
+const closedReportMemCache = new Map();
+
+function getHostHistoryKey(user) {
+  const identity = String(user?.username || user?.uid || 'anon')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_');
+  return `${HOST_HISTORY_KEY_PREFIX}${identity}`;
+}
+
+export function isUserSessionHost(sessionDoc, currentUser) {
+  if (!sessionDoc || !currentUser) return false;
+  const uid = auth?.currentUser?.uid || currentUser?.uid || '';
+  const isAdmin =
+    currentUser?.username?.toLowerCase() === 'administrador' ||
+    (Array.isArray(currentUser?.roles) && currentUser.roles.includes('admin'));
+  if (isAdmin) return true;
+  if (uid && sessionDoc.hostUid === uid) return true;
+  if (
+    currentUser?.username &&
+    sessionDoc.creadoPorUsername &&
+    currentUser.username.toLowerCase() === String(sessionDoc.creadoPorUsername).toLowerCase()
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export const COUNT_MODE_LABELS = {
+  abierto: 'Conteo abierto',
+  ciego: 'Conteo ciego',
+  totalmente_ciego: 'Conteo totalmente ciego'
+};
+
+export function resolveCountMode(docOrSummary) {
+  const mode = docOrSummary?.modoConteo;
+  if (mode === 'abierto' || mode === 'ciego' || mode === 'totalmente_ciego') {
+    return mode;
+  }
+  if (docOrSummary?.modoConteoCiego === false) return 'abierto';
+  return 'ciego';
+}
+
+function buildClosedSummaryItem(docData) {
+  if (!docData?.codigoSesion) return null;
+  const modoConteo = resolveCountMode(docData);
+  return {
+    codigoSesion: docData.codigoSesion,
+    sucursal: docData.sucursal || '',
+    estado: docData.estado || 'cerrada',
+    creadoPor: docData.creadoPor || '',
+    creadoPorUsername: docData.creadoPorUsername || '',
+    hostUid: docData.hostUid || '',
+    creadoEn: docData.creadoEn || '',
+    cerradoEn: docData.cerradoEn || '',
+    cerradoPor: docData.cerradoPor || docData.creadoPor || '',
+    modoConteo,
+    modoConteoCiego: modoConteo !== 'abierto',
+    totalCatalogo: Number(docData.totalCatalogo || 0),
+    totalConExistencia: Number(docData.totalConExistencia || 0),
+    departamentosIncluidos: docData.departamentosIncluidos || [],
+    departamentosExcluidos: docData.departamentosExcluidos || [],
+    departamentosTotalPos: Number(docData.departamentosTotalPos || (docData.departamentosIncluidos || []).length || 0),
+    alcanceLetras: docData.alcanceLetras || buildScopeLettersMap(docData.bloques)
+  };
+}
 
 export function canUserAccessInventario(user) {
   if (!user) return false;
@@ -93,9 +170,11 @@ export const inventarioService = {
   async createSession({
     currentUser,
     sucursal,
+    modoConteo = 'ciego',
     modoConteoCiego = true,
     parsedResult,
     deptSplitConfig = {},
+    selectedDepts = null,
     onProgress
   }) {
     const uid = getCurrentAuthUid(currentUser);
@@ -107,11 +186,16 @@ export const inventarioService = {
     const codigoSesion = await this.generateUniqueSessionCode();
 
     if (onProgress) onProgress({ step: 'Empaquetando y comprimiendo catálogo...', percent: 25 });
-    const { payload, bloques } = buildCompactInventoryPayload({
+    const { payload, bloques, stats: filteredStats } = buildCompactInventoryPayload({
       items: parsedResult.items,
       departamentos: parsedResult.departamentos,
-      deptSplitConfig
+      deptSplitConfig,
+      selectedDepts
     });
+
+    if (bloques.length === 0) {
+      throw new Error('No hay productos en los departamentos o letras seleccionadas.');
+    }
 
     const compressed = await gzipJsonPayload(payload);
     const chunks = splitIntoChunks(compressed, CHUNK_MAX_BYTES);
@@ -136,6 +220,11 @@ export const inventarioService = {
       };
     }
 
+    const allDeptNames = (parsedResult.departamentos || []).map(d => d.departamento || 'Sin departamento');
+    const includedSet = new Set(filteredStats.departamentosIncluidos || allDeptNames);
+    const departamentosExcluidos = allDeptNames.filter(name => !includedSet.has(name));
+
+    const resolvedMode = resolveCountMode({ modoConteo, modoConteoCiego });
     const sessionRef = doc(db, 'inventarios', codigoSesion);
     const sessionDocData = {
       codigoSesion,
@@ -146,12 +235,17 @@ export const inventarioService = {
       creadoPorUid: uid,
       hostUid: uid,
       creadoEn: new Date().toISOString(),
-      modoConteoCiego: Boolean(modoConteoCiego),
+      modoConteo: resolvedMode,
+      modoConteoCiego: resolvedMode !== 'abierto',
       totalChunks: chunks.length,
       compressedBytes: compressed.byteLength,
-      totalCatalogo: parsedResult.stats.totalCatalogo,
-      totalConExistencia: parsedResult.stats.totalConExistencia,
-      negativeStockCount: parsedResult.stats.negativeStockCount,
+      totalCatalogo: filteredStats.totalCatalogo,
+      totalConExistencia: filteredStats.totalConExistencia,
+      negativeStockCount: filteredStats.negativeStockCount,
+      departamentosIncluidos: filteredStats.departamentosIncluidos || allDeptNames,
+      departamentosExcluidos,
+      departamentosTotalPos: allDeptNames.length,
+      alcanceLetras: buildScopeLettersMap(bloquesMap),
       bloques: bloquesMap
     };
 
@@ -190,10 +284,81 @@ export const inventarioService = {
   },
 
   /**
+   * Lee el historial local de sesiones cerradas por el organizador (0 lecturas en Firestore).
+   */
+  getLocalHostHistory(currentUser) {
+    try {
+      const raw = localStorage.getItem(getHostHistoryKey(currentUser));
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  saveToLocalHostHistory(currentUser, summary) {
+    if (!summary?.codigoSesion) return;
+    try {
+      const key = getHostHistoryKey(currentUser);
+      const current = this.getLocalHostHistory(currentUser);
+      const filtered = current.filter(item => item?.codigoSesion !== summary.codigoSesion);
+      const next = [summary, ...filtered]
+        .sort((a, b) => String(b.cerradoEn || b.creadoEn || '').localeCompare(String(a.cerradoEn || a.creadoEn || '')))
+        .slice(0, 50);
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch (_) {}
+  },
+
+  /**
+   * Consulta en Firestore las sesiones cerradas organizadas por el usuario (o todas si es Admin),
+   * usando filtros de igualdad simple (sin requerir índices compuestos) y sincroniza la caché local.
+   */
+  async fetchHostClosedSessions(currentUser) {
+    const uid = getCurrentAuthUid(currentUser);
+    const localList = this.getLocalHostHistory(currentUser);
+    if (!uid) return localList;
+
+    const isAdmin =
+      currentUser?.username?.toLowerCase() === 'administrador' ||
+      (Array.isArray(currentUser?.roles) && currentUser.roles.includes('admin'));
+
+    const q = isAdmin
+      ? query(collection(db, 'inventarios'), where('estado', '==', 'cerrada'), limit(40))
+      : query(collection(db, 'inventarios'), where('hostUid', '==', uid), limit(40));
+
+    const snap = await getDocs(q);
+    const remoteMap = new Map();
+    snap.forEach((docSnap) => {
+      const data = docSnap.data();
+      if (data?.estado !== 'cerrada') return;
+      const summary = buildClosedSummaryItem({ ...data, codigoSesion: data.codigoSesion || docSnap.id });
+      if (summary) remoteMap.set(summary.codigoSesion, summary);
+    });
+
+    for (const item of localList) {
+      if (item?.codigoSesion && !remoteMap.has(item.codigoSesion)) {
+        remoteMap.set(item.codigoSesion, item);
+      }
+    }
+
+    const merged = Array.from(remoteMap.values())
+      .sort((a, b) => String(b.cerradoEn || b.creadoEn || '').localeCompare(String(a.cerradoEn || a.creadoEn || '')))
+      .slice(0, 50);
+
+    try {
+      localStorage.setItem(getHostHistoryKey(currentUser), JSON.stringify(merged));
+    } catch (_) {}
+
+    return merged;
+  },
+
+  /**
    * Une al participante a una sesión existente. Si el paquete ya existe en IndexedDB local,
    * no realiza ninguna lectura a `paquete/`.
    */
-  async joinSession(rawCode, onProgress) {
+  async joinSession(rawCode, onProgress, options = {}) {
+    const { allowClosed = false, isRestore = false } = options || {};
     const codigoSesion = normalizeSessionCodeInput(rawCode);
     if (!codigoSesion) {
       throw new Error('Ingresa un código de sesión válido (ej. INV-4829).');
@@ -207,27 +372,41 @@ export const inventarioService = {
 
     const sessionDoc = sessionSnap.data();
 
+    if (sessionDoc.estado === 'cerrada') {
+      if (!allowClosed) {
+        if (isRestore) {
+          this.setSavedActiveSessionCode('');
+          await inventarioStorage.clearSessionData(codigoSesion).catch(() => {});
+          return {
+            codigoSesion,
+            sessionDoc,
+            hydratedCatalog: null,
+            loadedFromCache: false,
+            closedOnly: false,
+            alreadyClosed: true
+          };
+        }
+        throw new Error(`La sesión ${codigoSesion} ya finalizó. Quien la organizó puede consultarla en la pestaña Historial.`);
+      }
+
+      const metaSnap = await getDoc(doc(db, 'inventarios', codigoSesion, 'cierre', 'meta'));
+      if (!metaSnap.exists()) {
+        throw new Error('No se encontró el reporte de cierre para esta sesión.');
+      }
+      return {
+        codigoSesion,
+        sessionDoc,
+        hydratedCatalog: null,
+        loadedFromCache: false,
+        closedOnly: true
+      };
+    }
+
     // Revisar primero IndexedDB local (0 lecturas a paquete/)
     let payload = await inventarioStorage.getSessionPackage(codigoSesion);
     let loadedFromCache = Boolean(payload);
 
     if (!payload) {
-      if (sessionDoc.estado === 'cerrada') {
-        // Si ya cerró y se borraron los chunks temporales, solo permitimos cargar cierre/meta si existe
-        const metaSnap = await getDoc(doc(db, 'inventarios', codigoSesion, 'cierre', 'meta'));
-        if (!metaSnap.exists()) {
-          throw new Error('Esta sesión ya fue cerrada y su paquete temporal fue liberado.');
-        }
-        this.setSavedActiveSessionCode(codigoSesion);
-        return {
-          codigoSesion,
-          sessionDoc,
-          hydratedCatalog: null,
-          loadedFromCache: false,
-          closedOnly: true
-        };
-      }
-
       const totalChunks = Number(sessionDoc.totalChunks || 0);
       if (totalChunks <= 0) {
         throw new Error('El paquete de la sesión no está disponible todavía.');
@@ -400,6 +579,18 @@ export const inventarioService = {
     }
 
     const localEntries = await inventarioStorage.getCountsForBloque(codigoSesion, bloqueId);
+    let minEntryIso = '';
+    let maxEntryIso = '';
+    for (const entry of localEntries) {
+      if (entry?.updatedAt) {
+        if (!minEntryIso || entry.updatedAt < minEntryIso) minEntryIso = entry.updatedAt;
+        if (!maxEntryIso || entry.updatedAt > maxEntryIso) maxEntryIso = entry.updatedAt;
+      }
+    }
+
+    const primerEscaneoEn = meta.firstScanAtByBloque?.[bloqueId] || minEntryIso || '';
+    const ultimoEscaneoEn = meta.lastScanAtByBloque?.[bloqueId] || maxEntryIso || '';
+
     const compactEntries = localEntries.map(e => [
       e.ean,
       Number(e.contado || 0),
@@ -419,16 +610,26 @@ export const inventarioService = {
       actualizadoPor: currentUser?.nombre || currentUser?.username || 'Usuario',
       actualizadoPorUid: uid,
       actualizadoEn: nowIso,
+      primerEscaneoEn,
+      ultimoEscaneoEn,
       formato: 'gzip_v1',
       totalProductos: compactEntries.length,
       data: Bytes.fromUint8Array(gzBytes)
     });
 
-    await updateDoc(doc(db, 'inventarios', codigoSesion), {
+    const sessionUpdateFields = {
       [`bloques.${bloqueId}.ultimoRespaldoEn`]: nowIso,
       [`bloques.${bloqueId}.tieneRespaldo`]: true,
       [`bloques.${bloqueId}.escaneados`]: compactEntries.length
-    });
+    };
+    if (primerEscaneoEn) {
+      sessionUpdateFields[`bloques.${bloqueId}.primerEscaneoEn`] = primerEscaneoEn;
+    }
+    if (ultimoEscaneoEn) {
+      sessionUpdateFields[`bloques.${bloqueId}.ultimoEscaneoEn`] = ultimoEscaneoEn;
+    }
+
+    await updateDoc(doc(db, 'inventarios', codigoSesion), sessionUpdateFields);
 
     const nextDirty = { ...(meta.dirtyBloques || {}), [bloqueId]: false };
     const nextBackups = { ...(meta.lastBackupAtByBloque || {}), [bloqueId]: nowIso };
@@ -438,7 +639,13 @@ export const inventarioService = {
       lastBackupAtByBloque: nextBackups
     });
 
-    return { skipped: false, count: compactEntries.length, syncedAt: nowIso };
+    return {
+      skipped: false,
+      count: compactEntries.length,
+      syncedAt: nowIso,
+      primerEscaneoEn,
+      ultimoEscaneoEn
+    };
   },
 
   /**
@@ -453,13 +660,38 @@ export const inventarioService = {
       const snap = await tx.get(sessionRef);
       if (!snap.exists()) throw new Error('Sesión no encontrada.');
       const data = snap.data();
-      if (!data.bloques?.[bloqueId]) throw new Error('Bloque no encontrado.');
+      const blk = data.bloques?.[bloqueId];
+      if (!blk) throw new Error('Bloque no encontrado.');
 
-      tx.update(sessionRef, {
+      const finalCount = backupRes.count ?? (blk.escaneados || 0);
+      const startIso = blk.primerEscaneoEn || backupRes.primerEscaneoEn || '';
+      const lastScanIso = blk.ultimoEscaneoEn || backupRes.ultimoEscaneoEn || nowIso;
+
+      let duracionMs = 0;
+      if (startIso) {
+        const sMs = Date.parse(startIso);
+        const eMs = Date.parse(nowIso);
+        if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+          duracionMs = eMs - sMs;
+        }
+      }
+      const promedioSegPorProducto = finalCount > 0 && duracionMs > 0
+        ? Number((duracionMs / 1000 / finalCount).toFixed(2))
+        : 0;
+
+      const updateFields = {
         [`bloques.${bloqueId}.estado`]: 'completado',
         [`bloques.${bloqueId}.completadoEn`]: nowIso,
-        [`bloques.${bloqueId}.escaneados`]: backupRes.count ?? (data.bloques[bloqueId].escaneados || 0)
-      });
+        [`bloques.${bloqueId}.ultimoEscaneoEn`]: lastScanIso,
+        [`bloques.${bloqueId}.escaneados`]: finalCount,
+        [`bloques.${bloqueId}.duracionMs`]: duracionMs,
+        [`bloques.${bloqueId}.promedioSegPorProducto`]: promedioSegPorProducto
+      };
+      if (startIso) {
+        updateFields[`bloques.${bloqueId}.primerEscaneoEn`] = startIso;
+      }
+
+      tx.update(sessionRef, updateFields);
     });
 
     const meta = (await inventarioStorage.getSessionMeta(codigoSesion)) || { codigoSesion };
@@ -548,6 +780,12 @@ export const inventarioService = {
       });
     }
 
+    const timingMetrics = computeTimingMetrics({
+      sessionDoc,
+      consolidation,
+      closedAtIso: nowIso
+    });
+
     const metaPayload = {
       codigoSesion,
       sucursal: sessionDoc?.sucursal || '',
@@ -556,7 +794,13 @@ export const inventarioService = {
       cerradoPorUid: uid,
       totalInconsistenciasChunks: chunks.length,
       manualAdjustmentsCount,
+      departamentosIncluidos: sessionDoc?.departamentosIncluidos || (consolidation.resumenDepartamentos || []).map(d => d.departamento),
+      departamentosExcluidos: sessionDoc?.departamentosExcluidos || [],
+      departamentosTotalPos: sessionDoc?.departamentosTotalPos || (consolidation.resumenDepartamentos || []).length,
+      alcanceLetras: sessionDoc?.alcanceLetras || buildScopeLettersMap(sessionDoc?.bloques),
       kpis: consolidation.kpis,
+      tiempos: timingMetrics.tiempos,
+      resumenBloques: timingMetrics.resumenBloques,
       resumenDepartamentos: consolidation.resumenDepartamentos
     };
 
@@ -596,16 +840,36 @@ export const inventarioService = {
       );
     }
 
-    return {
+    const closedSummary = buildClosedSummaryItem({
+      ...sessionDoc,
+      codigoSesion,
+      estado: 'cerrada',
+      cerradoEn: nowIso,
+      cerradoPor: metaPayload.cerradoPor,
+      alcanceLetras: metaPayload.alcanceLetras
+    });
+    if (closedSummary) {
+      this.saveToLocalHostHistory(currentUser, closedSummary);
+    }
+    this.setSavedActiveSessionCode('');
+    await inventarioStorage.clearSessionData(codigoSesion).catch(() => {});
+
+    const resultPayload = {
       meta: metaPayload,
       inconsistencias: consolidation.inconsistencias
     };
+    closedReportMemCache.set(codigoSesion, resultPayload);
+    return resultPayload;
   },
 
   /**
    * Lee `cierre/meta` + `cierre/inconsistencias_*` para consultar o re-exportar una sesión cerrada.
+   * Cachea el resultado en memoria durante la sesión del navegador para evitar lecturas repetidas al exportar PDF y Excel.
    */
-  async loadClosedReport(codigoSesion) {
+  async loadClosedReport(codigoSesion, { forceRefresh = false } = {}) {
+    if (!forceRefresh && closedReportMemCache.has(codigoSesion)) {
+      return closedReportMemCache.get(codigoSesion);
+    }
     const metaSnap = await getDoc(doc(db, 'inventarios', codigoSesion, 'cierre', 'meta'));
     if (!metaSnap.exists()) return null;
 
@@ -646,6 +910,8 @@ export const inventarioService = {
       }
     }
 
-    return { meta, inconsistencias };
+    const result = { meta, inconsistencias };
+    closedReportMemCache.set(codigoSesion, result);
+    return result;
   }
 };

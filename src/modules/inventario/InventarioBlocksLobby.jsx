@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { auth } from '../../config/firebase';
 import { sharePlainText } from '../../shared/shareUtils';
+import { COUNT_MODE_LABELS, resolveCountMode } from './inventarioService';
 
 function formatShortTime(iso) {
   if (!iso) return 'Sin respaldo aún';
@@ -123,7 +124,10 @@ export function InventarioBlocksLobby({
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Anfitrión: {sessionDoc?.creadoPor || '-'} • {sessionDoc?.modoConteoCiego ? 'Conteo ciego' : 'Conteo abierto'} • {(sessionDoc?.totalCatalogo || 0).toLocaleString()} productos cargados
+              Anfitrión: {sessionDoc?.creadoPor || '-'} • {COUNT_MODE_LABELS[resolveCountMode(sessionDoc)]} • {(sessionDoc?.totalCatalogo || 0).toLocaleString()} productos cargados
+              {Array.isArray(sessionDoc?.departamentosExcluidos) && sessionDoc.departamentosExcluidos.length > 0 && (
+                <> • {(sessionDoc?.departamentosIncluidos || []).length} de {sessionDoc?.departamentosTotalPos || (sessionDoc?.departamentosIncluidos || []).length} deptos</>
+              )}
             </p>
           </div>
 

@@ -15,6 +15,22 @@ import {
 
 const LOCAL_SEDES_KEY = 'erp_control_sedes';
 const LOCAL_AREAS_KEY = 'erp_control_areas';
+const LOCAL_SEDES_TS_KEY = 'erp_control_sedes_ts';
+const LOCAL_AREAS_TS_KEY = 'erp_control_areas_ts';
+const ORG_CACHE_TTL_MS = 8 * 60 * 60 * 1000;
+
+let sedesFetchPromise = null;
+let areasFetchPromise = null;
+
+function isOrgCacheFresh(dataKey, tsKey) {
+  try {
+    if (localStorage.getItem(dataKey) === null) return false;
+    const ts = Number(localStorage.getItem(tsKey) || 0);
+    return ts > 0 && (Date.now() - ts) < ORG_CACHE_TTL_MS;
+  } catch {
+    return false;
+  }
+}
 
 function getLocalSedes() {
   const raw = localStorage.getItem(LOCAL_SEDES_KEY);
@@ -38,6 +54,9 @@ function getLocalSedes() {
 
 function saveLocalSedes(list) {
   localStorage.setItem(LOCAL_SEDES_KEY, JSON.stringify(list));
+  try {
+    localStorage.setItem(LOCAL_SEDES_TS_KEY, String(Date.now()));
+  } catch (_) {}
   window.dispatchEvent(new Event('erp_sedes_changed'));
 }
 
@@ -62,7 +81,57 @@ function getLocalAreas() {
 
 function saveLocalAreas(list) {
   localStorage.setItem(LOCAL_AREAS_KEY, JSON.stringify(list));
+  try {
+    localStorage.setItem(LOCAL_AREAS_TS_KEY, String(Date.now()));
+  } catch (_) {}
   window.dispatchEvent(new Event('erp_areas_changed'));
+}
+
+async function fetchSedesFromFirestore() {
+  if (sedesFetchPromise) return sedesFetchPromise;
+  sedesFetchPromise = (async () => {
+    try {
+      const snap = await getDocs(collection(db, 'sedes'));
+      const items = snap.docs.map(d => {
+        const data = d.data() || {};
+        return {
+          id: d.id,
+          ...data,
+          areas: Array.isArray(data.areas) ? data.areas : [],
+          esDestino: data.esDestino !== false
+        };
+      });
+      items.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || ''));
+      saveLocalSedes(items);
+      return items;
+    } finally {
+      sedesFetchPromise = null;
+    }
+  })();
+  return sedesFetchPromise;
+}
+
+async function fetchAreasFromFirestore() {
+  if (areasFetchPromise) return areasFetchPromise;
+  areasFetchPromise = (async () => {
+    try {
+      const snap = await getDocs(collection(db, 'areas'));
+      const items = snap.docs.map(d => {
+        const data = d.data() || {};
+        return {
+          id: d.id,
+          ...data,
+          excluirTransferencias: Boolean(data.excluirTransferencias)
+        };
+      });
+      items.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || ''));
+      saveLocalAreas(items);
+      return items;
+    } finally {
+      areasFetchPromise = null;
+    }
+  })();
+  return areasFetchPromise;
 }
 
 function generateCleanId(prefix, text) {
@@ -116,44 +185,62 @@ export function resolveAreaObj(areaRef, areasList = []) {
 }
 
 export const organizationService = {
-  subscribeSedes(onUpdate) {
+  subscribeSedes(onUpdate, options = {}) {
+    const realtime = Boolean(options?.realtime);
     const initialLocal = getLocalSedes();
-    if (initialLocal.length > 0) {
+    if (initialLocal.length > 0 && typeof onUpdate === 'function') {
       onUpdate(initialLocal);
     }
 
+    const handler = () => {
+      if (typeof onUpdate === 'function') {
+        onUpdate(getLocalSedes());
+      }
+    };
+    window.addEventListener('erp_sedes_changed', handler);
+
+    let firebaseUnsub = null;
     if (isFirebaseConfigured) {
-      try {
-        const q = query(collection(db, 'sedes'));
-        return onSnapshot(
-          q,
-          (snap) => {
-            const items = snap.docs.map(d => {
-              const data = d.data() || {};
-              return {
-                id: d.id,
-                ...data,
-                areas: Array.isArray(data.areas) ? data.areas : [],
-                esDestino: data.esDestino !== false
-              };
-            });
-            items.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || ''));
-            onUpdate(items);
-            saveLocalSedes(items);
-          },
-          (err) => {
-            console.error('Error suscribiendo a sedes en Firebase:', err);
-            onUpdate(getLocalSedes());
-          }
-        );
-      } catch (err) {
-        console.error('Error inicializando snap de sedes:', err);
+      if (realtime) {
+        try {
+          const q = query(collection(db, 'sedes'));
+          firebaseUnsub = onSnapshot(
+            q,
+            (snap) => {
+              const items = snap.docs.map(d => {
+                const data = d.data() || {};
+                return {
+                  id: d.id,
+                  ...data,
+                  areas: Array.isArray(data.areas) ? data.areas : [],
+                  esDestino: data.esDestino !== false
+                };
+              });
+              items.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || ''));
+              saveLocalSedes(items);
+            },
+            (err) => {
+              console.error('Error suscribiendo a sedes en Firebase:', err);
+              handler();
+            }
+          );
+        } catch (err) {
+          console.error('Error inicializando snap de sedes:', err);
+        }
+      } else if (!isOrgCacheFresh(LOCAL_SEDES_KEY, LOCAL_SEDES_TS_KEY) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        fetchSedesFromFirestore().catch((err) => {
+          console.warn('Error cargando caché de sedes en Firebase:', err);
+          handler();
+        });
       }
     }
 
-    const handler = () => onUpdate(getLocalSedes());
-    window.addEventListener('erp_sedes_changed', handler);
-    return () => window.removeEventListener('erp_sedes_changed', handler);
+    return () => {
+      window.removeEventListener('erp_sedes_changed', handler);
+      if (typeof firebaseUnsub === 'function') {
+        firebaseUnsub();
+      }
+    };
   },
 
   async refreshSedesAndAreas() {
@@ -307,43 +394,61 @@ export const organizationService = {
     return true;
   },
 
-  subscribeAreas(onUpdate) {
+  subscribeAreas(onUpdate, options = {}) {
+    const realtime = Boolean(options?.realtime);
     const initialLocal = getLocalAreas();
-    if (initialLocal.length > 0) {
+    if (initialLocal.length > 0 && typeof onUpdate === 'function') {
       onUpdate(initialLocal);
     }
 
+    const handler = () => {
+      if (typeof onUpdate === 'function') {
+        onUpdate(getLocalAreas());
+      }
+    };
+    window.addEventListener('erp_areas_changed', handler);
+
+    let firebaseUnsub = null;
     if (isFirebaseConfigured) {
-      try {
-        const q = query(collection(db, 'areas'));
-        return onSnapshot(
-          q,
-          (snap) => {
-            const items = snap.docs.map(d => {
-              const data = d.data() || {};
-              return {
-                id: d.id,
-                ...data,
-                excluirTransferencias: Boolean(data.excluirTransferencias)
-              };
-            });
-            items.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || ''));
-            onUpdate(items);
-            saveLocalAreas(items);
-          },
-          (err) => {
-            console.error('Error suscribiendo a áreas en Firebase:', err);
-            onUpdate(getLocalAreas());
-          }
-        );
-      } catch (err) {
-        console.error('Error inicializando snap de áreas:', err);
+      if (realtime) {
+        try {
+          const q = query(collection(db, 'areas'));
+          firebaseUnsub = onSnapshot(
+            q,
+            (snap) => {
+              const items = snap.docs.map(d => {
+                const data = d.data() || {};
+                return {
+                  id: d.id,
+                  ...data,
+                  excluirTransferencias: Boolean(data.excluirTransferencias)
+                };
+              });
+              items.sort((a, b) => (a.nombre || '').localeCompare(b.nombre || ''));
+              saveLocalAreas(items);
+            },
+            (err) => {
+              console.error('Error suscribiendo a áreas en Firebase:', err);
+              handler();
+            }
+          );
+        } catch (err) {
+          console.error('Error inicializando snap de áreas:', err);
+        }
+      } else if (!isOrgCacheFresh(LOCAL_AREAS_KEY, LOCAL_AREAS_TS_KEY) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        fetchAreasFromFirestore().catch((err) => {
+          console.warn('Error cargando caché de áreas en Firebase:', err);
+          handler();
+        });
       }
     }
 
-    const handler = () => onUpdate(getLocalAreas());
-    window.addEventListener('erp_areas_changed', handler);
-    return () => window.removeEventListener('erp_areas_changed', handler);
+    return () => {
+      window.removeEventListener('erp_areas_changed', handler);
+      if (typeof firebaseUnsub === 'function') {
+        firebaseUnsub();
+      }
+    };
   },
 
   async createArea(nombre, excluirTransferencias = false) {

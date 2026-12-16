@@ -33,6 +33,7 @@ import {
   playOrderSuccessSound
 } from '../transferencias';
 import { userService } from '../usuarios/userService';
+import { catalogService } from '../catalogo/catalogService';
 import {
   transitionView,
   QuantityStepper,
@@ -169,15 +170,39 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
   const [isHistorialInitialLoading, setIsHistorialInitialLoading] = useState(false);
   const [detailSolicitud, setDetailSolicitud] = useState(null);
   const [usersList, setUsersList] = useState([]);
+  const [hasLoadedCloudHistory, setHasLoadedCloudHistory] = useState(() => transferService.isRecentHistoryLoaded());
   const isSubmittingRef = useRef(false);
   const { pendingSyncIds } = usePendingSync();
 
   useEffect(() => {
+    const handleHistoryLoaded = (e) => {
+      setHasLoadedCloudHistory(Boolean(e?.detail?.loaded ?? transferService.isRecentHistoryLoaded()));
+    };
+    window.addEventListener('erp_solicitudes_history_loaded', handleHistoryLoaded);
+    return () => window.removeEventListener('erp_solicitudes_history_loaded', handleHistoryLoaded);
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'historial' || hasLoadedCloudHistory) return;
+    const handleOnline = () => {
+      transferService.ensureRecentSolicitudesLoaded().then(() => {
+        setHasLoadedCloudHistory(transferService.isRecentHistoryLoaded());
+      }).catch(() => {});
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [activeTab, hasLoadedCloudHistory]);
+
+  useEffect(() => {
+    const unsubClean = catalogService.subscribeCleanCatalog();
+    const unsubRelated = catalogService.subscribeRelatedCodes();
     const unsub = userService.subscribeUsers((list) => {
       setUsersList(list);
     });
     return () => {
       if (typeof unsub === 'function') unsub();
+      if (typeof unsubClean === 'function') unsubClean();
+      if (typeof unsubRelated === 'function') unsubRelated();
     };
   }, []);
 
@@ -190,7 +215,14 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
     if (newTab === 'historial') {
       setIsHistorialInitialLoading(true);
       setHistoryLimit(15);
-      setTimeout(() => setIsHistorialInitialLoading(false), 220);
+      const minAnim = new Promise(resolve => setTimeout(resolve, 220));
+      const loadHistoryPromise = transferService.isRecentHistoryLoaded()
+        ? Promise.resolve()
+        : transferService.ensureRecentSolicitudesLoaded().catch(() => {});
+      Promise.all([minAnim, loadHistoryPromise]).then(() => {
+        setHasLoadedCloudHistory(transferService.isRecentHistoryLoaded());
+        setIsHistorialInitialLoading(false);
+      });
     }
     transitionView(() => {
       setActiveTab(newTab);
@@ -1045,7 +1077,7 @@ export const RecibirModule = React.memo(function RecibirModule({ currentUser, on
                 }`}
               >
                 <History className="w-3.5 h-3.5" />
-                <span>Historial ({historialList.length})</span>
+                <span>{hasLoadedCloudHistory ? `Historial (${historialList.length})` : 'Historial'}</span>
               </button>
             </div>
           )}

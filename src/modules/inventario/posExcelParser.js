@@ -331,6 +331,113 @@ export const DEFAULT_ALPHA_RANGES = [
   { key: '0-9', label: '0-9 / Otros', isOther: true }
 ];
 
+/**
+ * Parsea letras sueltas (ej. "I", "A, B, C"), rangos (ej. "A-F, G-M") o "0-9".
+ * Agrega automáticamente "0-9 / Otros" únicamente cuando los rangos cubren todo A-Z.
+ */
+export function parseAlphaRangesInput(rawStr) {
+  const tokens = String(rawStr || '')
+    .split(/[,;]+/)
+    .map(p => p.trim().toUpperCase())
+    .filter(Boolean)
+    .flatMap(part => {
+      if (!part.includes('-') && /^[A-Z](\s+[A-Z])+$/.test(part)) {
+        return part.split(/\s+/);
+      }
+      return [part];
+    });
+
+  const ranges = [];
+  const seenKeys = new Set();
+  const coveredLetters = new Set();
+  let hasExplicitOther = false;
+
+  const addRange = (rangeObj) => {
+    if (seenKeys.has(rangeObj.key)) return;
+    seenKeys.add(rangeObj.key);
+    ranges.push(rangeObj);
+  };
+
+  for (const part of tokens) {
+    if (part === '0-9' || part === 'OTROS' || part === '0-9 / OTROS') {
+      hasExplicitOther = true;
+      addRange({ key: '0-9', label: '0-9 / Otros', isOther: true });
+      continue;
+    }
+
+    const singleMatch = part.match(/^([A-Z])$/);
+    if (singleMatch) {
+      const ch = singleMatch[1];
+      coveredLetters.add(ch);
+      addRange({ key: ch, label: ch, start: ch, end: ch });
+      continue;
+    }
+
+    const rangeMatch = part.match(/^([A-Z])\s*-\s*([A-Z])$/);
+    if (rangeMatch && rangeMatch[1] <= rangeMatch[2]) {
+      const start = rangeMatch[1];
+      const end = rangeMatch[2];
+      for (let code = start.charCodeAt(0); code <= end.charCodeAt(0); code++) {
+        coveredLetters.add(String.fromCharCode(code));
+      }
+      if (start === end) {
+        addRange({ key: start, label: start, start, end });
+      } else {
+        addRange({ key: `${start}-${end}`, label: `${start}-${end}`, start, end });
+      }
+    }
+  }
+
+  if (ranges.length > 0 && !hasExplicitOther && coveredLetters.size === 26) {
+    addRange({ key: '0-9', label: '0-9 / Otros', isOther: true });
+  }
+
+  return ranges;
+}
+
+/**
+ * Calcula en O(26) cuántas claves activas (>0) coinciden con la configuración de letras de un departamento.
+ */
+export function countDeptActivosForConfig(deptStat, cfg) {
+  if (!deptStat) return 0;
+  if (!cfg || cfg.mode !== 'alpha') return Number(deptStat.activos || 0);
+  const ranges = Array.isArray(cfg.ranges) ? cfg.ranges : [];
+  if (ranges.length === 0) return 0;
+
+  let total = 0;
+  for (const [ch, count] of Object.entries(deptStat.letterCounts || {})) {
+    const matched = ranges.some(rDef => {
+      if (rDef.isOther || rDef.key === '0-9') return ch === '0-9';
+      if (ch === '0-9') return false;
+      return ch >= rDef.start && ch <= rDef.end;
+    });
+    if (matched) total += Number(count || 0);
+  }
+  return total;
+}
+
+/**
+ * Construye un mapa { [departamento]: "I" | "A-F, G-M" } solo para departamentos divididos o filtrados por letra.
+ */
+export function buildScopeLettersMap(bloquesMapOrArray) {
+  const list = Array.isArray(bloquesMapOrArray)
+    ? bloquesMapOrArray
+    : Object.values(bloquesMapOrArray || {});
+  const map = {};
+  for (const b of list) {
+    if (!b?.dept || !b?.letras || b.letras === 'TODO') continue;
+    if (!map[b.dept]) map[b.dept] = [];
+    if (!map[b.dept].includes(b.letras)) {
+      map[b.dept].push(b.letras);
+    }
+  }
+  const formatted = {};
+  for (const [dept, arr] of Object.entries(map)) {
+    formatted[dept] = arr.join(', ');
+  }
+  return formatted;
+}
+
 export function matchAlphaRange(descripcion, rangeDef) {
   const ch = normalizeInitialChar(descripcion);
   if (rangeDef.isOther || rangeDef.key === '0-9') {
@@ -341,29 +448,48 @@ export function matchAlphaRange(descripcion, rangeDef) {
 }
 
 /**
- * Construye los bloques configurados según la preferencia por departamento ('single' o 'alpha' con rangos)
+ * Construye los bloques configurados según la preferencia por departamento ('single' o 'alpha' con letras/rangos)
  * y genera el payload compacto listo para comprimir.
  */
 export function buildCompactInventoryPayload({
   items = [],
   departamentos = [],
-  deptSplitConfig = {} // { [deptName]: { mode: 'single' | 'alpha', ranges?: [{ label, start, end, isOther }] } }
+  deptSplitConfig = {}, // { [deptName]: { mode: 'single' | 'alpha', ranges?: [{ label, start, end, isOther }] } }
+  selectedDepts = null // Array opcional con los departamentos incluidos (por defecto todos)
 }) {
-  const depts = departamentos.map(d => d.departamento || 'Sin departamento');
-  if (!depts.includes('Sin departamento')) depts.push('Sin departamento');
+  const allowedSet = Array.isArray(selectedDepts) && selectedDepts.length > 0
+    ? new Set(selectedDepts)
+    : null;
+
+  const filteredDepartamentos = allowedSet
+    ? departamentos.filter(d => allowedSet.has(d.departamento || 'Sin departamento'))
+    : departamentos;
+  const filteredItems = allowedSet
+    ? items.filter(it => allowedSet.has(it.departamento || 'Sin departamento'))
+    : items;
+
+  const depts = filteredDepartamentos.map(d => d.departamento || 'Sin departamento');
+  if (
+    filteredItems.some(it => !it.departamento || it.departamento === 'Sin departamento') &&
+    !depts.includes('Sin departamento')
+  ) {
+    depts.push('Sin departamento');
+  }
   const deptIndexMap = new Map(depts.map((name, idx) => [name, idx]));
 
   const bloques = [];
+  const includedItems = [];
 
   for (let deptIdx = 0; deptIdx < depts.length; deptIdx++) {
     const deptName = depts[deptIdx];
-    const deptItems = items.filter(it => (it.departamento || 'Sin departamento') === deptName);
+    const deptItems = filteredItems.filter(it => (it.departamento || 'Sin departamento') === deptName);
     if (deptItems.length === 0) continue;
 
     const cfg = deptSplitConfig[deptName] || { mode: 'single' };
     const slug = slugifyId(deptName);
 
     if (cfg.mode !== 'alpha') {
+      includedItems.push(...deptItems);
       const esperados = deptItems.filter(it => it.existenciaPos > 0).length;
       bloques.push({
         id: `${slug}_ALL`,
@@ -376,13 +502,16 @@ export function buildCompactInventoryPayload({
         rangeDef: null
       });
     } else {
-      const ranges = Array.isArray(cfg.ranges) && cfg.ranges.length > 0
-        ? cfg.ranges
-        : DEFAULT_ALPHA_RANGES;
+      const ranges = Array.isArray(cfg.ranges) ? cfg.ranges : DEFAULT_ALPHA_RANGES;
+      if (ranges.length === 0) continue;
 
+      const deptMatchedSet = new Set();
       for (const rDef of ranges) {
-        const rangeItems = deptItems.filter(it => matchAlphaRange(it.descripcion, rDef));
+        const rangeItems = deptItems.filter(
+          it => !deptMatchedSet.has(it) && matchAlphaRange(it.descripcion, rDef)
+        );
         if (rangeItems.length === 0) continue;
+        for (const it of rangeItems) deptMatchedSet.add(it);
         const esperados = rangeItems.filter(it => it.existenciaPos > 0).length;
         const rangeSlug = String(rDef.key || rDef.label || 'R').replace(/[^a-zA-Z0-9-]+/g, '');
         bloques.push({
@@ -396,11 +525,14 @@ export function buildCompactInventoryPayload({
           rangeDef: rDef
         });
       }
+      if (deptMatchedSet.size > 0) {
+        includedItems.push(...deptMatchedSet);
+      }
     }
   }
 
   // Tupla compacta: [ean, descripcion, existenciaPos, deptIdx]
-  const compactItems = items.map(it => [
+  const compactItems = includedItems.map(it => [
     it.ean,
     it.descripcion,
     it.existenciaPos,
@@ -423,7 +555,25 @@ export function buildCompactInventoryPayload({
     items: compactItems
   };
 
-  return { payload, bloques };
+  let totalConExistencia = 0;
+  let negativeStockCount = 0;
+  for (const it of includedItems) {
+    if (it.existenciaPos > 0) totalConExistencia++;
+    else if (it.existenciaPos < 0) negativeStockCount++;
+  }
+
+  const activeDepts = Array.from(new Set(bloques.map(b => b.dept)));
+
+  return {
+    payload,
+    bloques,
+    stats: {
+      totalCatalogo: includedItems.length,
+      totalConExistencia,
+      negativeStockCount,
+      departamentosIncluidos: activeDepts
+    }
+  };
 }
 
 /**

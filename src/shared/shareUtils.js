@@ -127,6 +127,32 @@ export async function shareOrDownloadFile({ blob, fileName, title = 'ERP Control
   return downloadBlobFile({ blob, fileName });
 }
 
+export async function downloadThenShareFile({ blob, fileName, title = 'ERP Control' }) {
+  if (!blob || !fileName) return { status: 'error' };
+
+  const downloadRes = downloadBlobFile({ blob, fileName });
+
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File === 'function') {
+    try {
+      const file = new File([blob], fileName, { type: blob.type || 'application/octet-stream' });
+      const canShareFiles = typeof navigator.canShare === 'function'
+        ? navigator.canShare({ files: [file] })
+        : true;
+      if (canShareFiles) {
+        await navigator.share({ title, files: [file] });
+        return { status: 'downloaded_and_shared' };
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { status: downloadRes.status === 'downloaded' ? 'downloaded' : 'cancelled' };
+      }
+      // Si el navegador no permite compartir archivos tras descargar, conservar la descarga realizada
+    }
+  }
+
+  return downloadRes;
+}
+
 export async function sharePocaExistenciaExcel(items = [], solicitud = null) {
   const list = Array.isArray(items) ? items : [];
   if (list.length === 0) return { status: 'empty' };
